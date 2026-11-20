@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Draft Outbox</title>
+<style>
+  :root { --bg:#f6f6f4; --card:#fff; --ink:#1c1c1a; --mute:#6b6b66; --line:#e2e2dd; --accent:#1f6feb; --danger:#c0392b; --ok:#1a7f4b; --warn:#a15c00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --card:#1f1f1e; --ink:#ececea; --mute:#9a9a94; --line:#33332f; --accent:#5b9dff; --danger:#ff7b6b; --ok:#4cc38a; --warn:#e0a340; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0 8px 0 0; }
+  .tab { background:none; border:0; padding:6px 2px; color:var(--mute); cursor:pointer; font:inherit; border-bottom:2px solid transparent; }
+  .tab.on { color:var(--ink); border-bottom-color:var(--accent); }
+  #warn { color:var(--danger); font-size:13px; }
+  main { display:grid; grid-template-columns:300px 1fr; min-height:calc(100vh - 52px); }
+  main.wide { display:block; }
+  #list { border-right:1px solid var(--line); overflow:auto; max-height:calc(100vh - 52px); }
+  .item { padding:10px 16px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .item:hover { background:var(--card); }
+  .item.active { background:var(--card); border-left:3px solid var(--accent); padding-left:13px; }
+  .item b { display:block; }
+  .item span { color:var(--mute); font-size:13px; word-break:break-all; }
+  #pane { padding:16px; max-width:820px; }
+  label { display:block; font-size:12px; color:var(--mute); margin:12px 0 4px; }
+  input, textarea { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); font:inherit; }
+  textarea { min-height:320px; resize:vertical; }
+  .row { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; align-items:center; }
+  .row input { width:auto; }
+  button { padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.small { padding:4px 10px; font-size:13px; }
+  .msg { font-size:13px; }
+  .ok { color:var(--ok); } .err { color:var(--danger); } .muted { color:var(--mute); } .warnc { color:var(--warn); }
+  .empty { padding:40px 16px; color:var(--mute); }
+  table { width:100%; border-collapse:collapse; margin-top:14px; font-size:14px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mute); font-weight:500; font-size:12px; }
+  td.addr { word-break:break-all; }
+  .box { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } #list { max-height:220px; border-right:0; border-bottom:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Draft Outbox</h1>
+  <button class="tab" data-tab="drafts">Drafts</button>
+  <button class="tab" data-tab="queue">Queue</button>
+  <button class="tab" data-tab="sent">Sent</button>
+  <span id="warn"></span>
+</header>
+<main id="main"><div id="list"></div><div id="pane"></div></main>
+<script>
+let S = {drafts:[], queue:[], sent:[], queue_state:{}}, tab = 'drafts', currentId = null, editing = false;
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt = iso => iso ? new Date(iso).toLocaleString([], {weekday:'short', hour:'2-digit', minute:'2-digit', day:'numeric', month:'short'}) : '-';
+const post = (url, body) => fetch(url, {method:'POST', body: JSON.stringify(body || {})}).then(async r => ({ok:r.ok, ...(await r.json())}));
+
+async function refresh() {
+  S = await (await fetch('/api/state')).json();
+  $('#warn').textContent = S.token_set ? '' : 'Token not set: sending disabled';
+  document.querySelectorAll('.tab').forEach(t => {
+    const n = {drafts:S.drafts.length, queue:S.queue.length, sent:S.sent_total}[t.dataset.tab];
+    t.textContent = t.dataset.tab[0].toUpperCase() + t.dataset.tab.slice(1) + ` (${n})`;
+    t.classList.toggle('on', t.dataset.tab === tab);
+  });
+  render();
+}
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => { tab = t.dataset.tab; editing = false; refresh(); });
+
+function render() {
+  if (tab === 'drafts') return renderDrafts();
+  $('#main').className = 'wide'; $('#list').style.display = 'none';
+  if (tab === 'queue') renderQueue(); else renderSent();
+}
+
+/* ---------- Drafts ---------- */
+function renderDrafts() {
+  $('#main').className = ''; $('#list').style.display = '';
+  if (editing && S.drafts.find(d => d.id === currentId)) return renderList(); // don't wipe the editor while typing
+  if (!S.drafts.find(d => d.id === currentId)) currentId = S.drafts[0] && S.drafts[0].id;
+  renderList(); renderEditor();
+}
+function renderList() {
+  $('#list').innerHTML = S.drafts.map(d =>
+    `<div class="item ${d.id===currentId?'active':''}" data-id="${d.id}"><b>${esc(d.org)}</b><span>${esc(d.to)}</span></div>`).join('')
+    || '<div class="empty">No drafts. Confirmed ones are in the Queue tab.</div>';
+  document.querySelectorAll('.item').forEach(el => el.onclick = () => { currentId = el.dataset.id; editing = false; renderList(); renderEditor(); });
+}
+function renderEditor() {
+  const d = S.drafts.find(x => x.id === currentId);
+  if (!d) { $('#pane').innerHTML = '<div class="empty">Nothing to edit.</div>'; return; }
+  $('#pane').innerHTML = `
+    <label>To</label><input id="to" value="${esc(d.to)}">
+    <label>Subject</label><input id="subject" value="${esc(d.subject)}">
+    <label>Body</label><textarea id="body">${esc(d.body)}</textarea>
+    <div class="row">
+      <button id="confirm" class="primary">Confirm &rarr; add to queue</button>
+      <button id="save">Save edits</button>
+      <button id="sendnow">Send now</button>
+      <span id="msg" class="msg"></span>
+    </div>
+    <div class="row">
+      <input id="testto" placeholder="test address (your own email)" style="min-width:260px">
+      <button id="test">Send test</button>
+    </div>`;
+  ['to','subject','body','testto'].forEach(id => $('#'+id).oninput = () => editing = true);
+  $('#save').onclick = async () => {
+    const r = await fetch('/api/drafts/' + d.id, {method:'PUT', body: JSON.stringify(fields())});
+    say(r.ok ? 'Saved' : 'Save failed', r.ok ? 'ok' : 'err'); editing = false; refresh();
+  };
+  $('#confirm').onclick = async () => {
+    const r = await post(`/api/drafts/${d.id}/confirm`, fields());
+    if (r.ok) { editing = false; currentId = null; refresh(); } else say(r.error, 'err');
+  };
+  $('#sendnow').onclick = async () => {
+    const f = fields();
+    if (!confirm(`Send this email to ${f.to} right now? This cannot be undone.`)) return;
+    say('Sending...');
+    const r = await post(`/api/drafts/${d.id}/send`, f);
+    if (r.ok) { editing = false; currentId = null; refresh(); } else say(r.error, 'err');
+  };
+  $('#test').onclick = async () => {
+    say('Sending test...');
+    const r = await post(`/api/drafts/${d.id}/test`, {...fields(), test_to: $('#testto').value});
+    say(r.ok ? 'Test sent (draft kept)' : r.error, r.ok ? 'ok' : 'err');
+  };
+}
+const fields = () => ({to: $('#to').value, subject: $('#subject').value, body: $('#body').value});
+const say = (t, cls) => { const m = $('#msg'); if (m) { m.textContent = t; m.className = 'msg ' + (cls || ''); } };
+
+/* ---------- Queue ---------- */
+function localInputValue(d) { const p = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; }
+function renderQueue() {
+  const st = S.queue_state || {}, q = S.queue;
+  const pending = q.filter(x => x.status === 'scheduled').length;
+  const unsched = q.filter(x => x.status === 'unscheduled').length;
+  const prevStart = $('#qstart') ? $('#qstart').value : localInputValue(new Date(Date.now() + 5*60000));
+  const prevHours = $('#qhours') ? $('#qhours').value : (st.hours || 4);
+  $('#pane').innerHTML = `
+    <div class="box">
+      <b>Auto-send schedule</b>
+      <div class="muted msg">Spreads every queued email evenly from the start time across the hours you set. The server must stay running.</div>
+      <div class="row">
+        <label style="margin:0">Start</label><input id="qstart" type="datetime-local" value="${prevStart}">
+        <label style="margin:0">over</label><input id="qhours" type="number" min="0.1" step="0.5" value="${prevHours}" style="width:80px"> <span>hours</span>
+        <button id="qsched" class="primary">Schedule ${q.length} email${q.length===1?'':'s'}</button>
+        ${st.start ? `<button id="qpause">${st.paused ? 'Resume' : 'Pause'}</button>` : ''}
+      </div>
+      <div class="msg" style="margin-top:8px">
+        ${st.start ? `Last scheduled: ${fmt(st.start)} over ${st.hours}h &middot; 1 email every ${st.gap_minutes} min &middot; ` : ''}
+        ${st.paused ? '<span class="warnc">Paused</span>' : (pending ? `<span class="ok">Running: ${pending} waiting</span>` : '<span class="muted">Nothing scheduled</span>')}
+        ${unsched ? ` &middot; <span class="warnc">${unsched} not scheduled yet: press Schedule</span>` : ''}
+        <span id="msg" class="msg"></span>
+      </div>
+    </div>
+    ${q.length ? `<table><tr><th>Send at</th><th>To</th><th>Subject</th><th>Status</th><th></th></tr>
+      ${q.slice().sort((a,b) => (a.scheduled_at||'z').localeCompare(b.scheduled_at||'z')).map(x => `<tr>
+        <td>${x.scheduled_at ? fmt(x.scheduled_at) : '-'}</td>
+        <td class="addr"><b>${esc(x.org)}</b><br>${esc(x.to)}</td><td>${esc(x.subject)}</td>
+        <td class="${x.status==='failed'?'err':''}">${esc(x.status)}${x.error ? '<br><span class="msg">'+esc(x.error)+'</span>' : ''}</td>
+        <td>${x.status !== 'sending' ? `<button class="small" data-unq="${x.id}">Back to drafts</button>` : ''}</td></tr>`).join('')}</table>`
+      : '<div class="empty">Queue is empty. Confirm drafts to add them.</div>'}`;
+  $('#qsched').onclick = async () => {
+    const start = new Date($('#qstart').value);
+    if (isNaN(start)) return say('Pick a start time', 'err');
+    const r = await post('/api/queue/schedule', {start: start.toISOString(), hours: $('#qhours').value});
+    if (!r.ok) say(r.error, 'err'); refresh();
+  };
+  if ($('#qpause')) $('#qpause').onclick = async () => { await post('/api/queue/' + (st.paused ? 'resume' : 'pause')); refresh(); };
+  document.querySelectorAll('[data-unq]').forEach(b => b.onclick = async () => {
+    const r = await post(`/api/queue/${b.dataset.unq}/unqueue`); if (!r.ok) alert(r.error); refresh(); });
+}
+
+/* ---------- Sent ---------- */
+function renderSent() {
+  $('#pane').innerHTML = S.sent.length ? `<div class="muted msg">Latest ${S.sent.length} of ${S.sent_total}</div>
+    <table><tr><th>Sent</th><th>To</th><th>Subject</th><th>How</th></tr>
+    ${S.sent.map(x => `<tr><td>${fmt(x.sent_at)}</td><td class="addr"><b>${esc(x.org)}</b><br>${esc(x.to)}</td><td>${esc(x.subject)}</td><td>${esc(x.via || 'manual')}</td></tr>`).join('')}</table>`
+    : '<div class="empty">Nothing sent yet.</div>';
+}
+
+refresh();
+setInterval(() => { if (tab !== 'drafts' || !editing) refresh(); }, 10000);
+</script>
+</body>
+</html>

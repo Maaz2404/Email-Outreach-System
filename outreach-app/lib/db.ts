@@ -1,0 +1,175 @@
+// SQLite holds sending state only. Lead data lives in the Google Sheet.
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS mailboxes (
+  id INTEGER PRIMARY KEY,
+  label TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_secure INTEGER NOT NULL DEFAULT 1,
+  imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL DEFAULT 993,
+  username TEXT NOT NULL,
+  password_enc TEXT NOT NULL,
+  save_to_sent INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'ok',          -- ok | error
+  last_error TEXT,
+  imap_uidvalidity TEXT, imap_last_uid INTEGER, imap_last_poll TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS campaigns (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  method TEXT NOT NULL DEFAULT 'four_step',   -- four_step | example
+  personalisation TEXT NOT NULL DEFAULT '', who_am_i TEXT NOT NULL DEFAULT '',
+  offer TEXT NOT NULL DEFAULT '', cta TEXT NOT NULL DEFAULT '',
+  example_email TEXT NOT NULL DEFAULT '',
+  model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
+  followup_brief TEXT NOT NULL DEFAULT '',
+  followup_wait_days INTEGER NOT NULL DEFAULT 3,
+  followup_max INTEGER NOT NULL DEFAULT 0,
+  auto_followups INTEGER NOT NULL DEFAULT 0,  -- hidden: no UI yet
+  status TEXT NOT NULL DEFAULT 'setup',       -- setup | running | paused | archived
+  period_start TEXT, period_end TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS campaign_mailboxes (
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id),
+  PRIMARY KEY (campaign_id, mailbox_id)
+);
+CREATE TABLE IF NOT EXISTS emails (
+  id INTEGER PRIMARY KEY,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  mailbox_id INTEGER REFERENCES mailboxes(id),
+  kind TEXT NOT NULL DEFAULT 'first',         -- first | followup
+  parent_email_id INTEGER REFERENCES emails(id),
+  lead_tab TEXT NOT NULL, lead_key TEXT NOT NULL, lead_row INTEGER,
+  lead_org TEXT NOT NULL DEFAULT '', lead_name TEXT NOT NULL DEFAULT '',
+  to_addr TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft',       -- draft | confirmed | scheduled | sending | sent | failed | bounced | cancelled
+  scheduled_at TEXT, sent_at TEXT,
+  message_id TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS emails_status ON emails(status, scheduled_at);
+CREATE INDEX IF NOT EXISTS emails_to ON emails(to_addr);
+CREATE TABLE IF NOT EXISTS replies (
+  id INTEGER PRIMARY KEY,
+  mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id),
+  email_id INTEGER REFERENCES emails(id),
+  lead_tab TEXT, lead_key TEXT, lead_row INTEGER, lead_org TEXT,
+  kind TEXT NOT NULL,                         -- reply | bounce | flagged
+  from_addr TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  category TEXT,                              -- see REPLY_CATEGORIES; NULL = unclassified
+  category_source TEXT,                       -- llm | header | manual
+  reviewed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (mailbox_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS suppression (
+  id INTEGER PRIMARY KEY,
+  value TEXT NOT NULL UNIQUE,                 -- address or domain, lower-case
+  type TEXT NOT NULL,                         -- address | domain
+  reason TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS sheet_writes (
+  id INTEGER PRIMARY KEY,
+  lead_tab TEXT NOT NULL, lead_key TEXT NOT NULL, lead_row INTEGER,
+  updates TEXT NOT NULL,                      -- JSON {column: value}
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`;
+
+const g = globalThis as unknown as { __outreachDb?: DatabaseSync };
+
+export function dataDir(): string {
+  return path.resolve(/*turbopackIgnore: true*/ process.env.DATA_DIR || path.join(process.cwd(), "data"));
+}
+
+export function db(): DatabaseSync {
+  if (g.__outreachDb) return g.__outreachDb;
+  fs.mkdirSync(dataDir(), { recursive: true });
+  const d = new DatabaseSync(path.join(dataDir(), "outreach.db"));
+  d.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+  d.exec(SCHEMA);
+  g.__outreachDb = d;
+  return d;
+}
+
+type Param = string | number | bigint | null | Uint8Array;
+
+export function all<T>(sql: string, ...params: Param[]): T[] {
+  return db().prepare(sql).all(...params) as T[];
+}
+
+export function get<T>(sql: string, ...params: Param[]): T | undefined {
+  return db().prepare(sql).get(...params) as T | undefined;
+}
+
+export function run(sql: string, ...params: Param[]): { changes: number; lastInsertRowid: number } {
+  const r = db().prepare(sql).run(...params);
+  return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
+}
+
+export function tx<T>(fn: () => T): T {
+  const d = db();
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    const out = fn();
+    d.exec("COMMIT");
+    return out;
+  } catch (e) {
+    d.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export const nowIso = () => new Date().toISOString();
+
+// ---- row types ----
+export interface MailboxRow {
+  id: number; label: string; email: string; display_name: string;
+  smtp_host: string; smtp_port: number; smtp_secure: number;
+  imap_host: string; imap_port: number; username: string; password_enc: string;
+  save_to_sent: number; status: string; last_error: string | null;
+  imap_uidvalidity: string | null; imap_last_uid: number | null; imap_last_poll: string | null;
+  created_at: string;
+}
+export interface CampaignRow {
+  id: number; name: string; method: "four_step" | "example";
+  personalisation: string; who_am_i: string; offer: string; cta: string;
+  example_email: string; model_emails: string;
+  followup_brief: string; followup_wait_days: number; followup_max: number; auto_followups: number;
+  status: "setup" | "running" | "paused" | "archived";
+  period_start: string | null; period_end: string | null; created_at: string;
+}
+export interface EmailRow {
+  id: number; campaign_id: number; mailbox_id: number | null; kind: "first" | "followup";
+  parent_email_id: number | null; lead_tab: string; lead_key: string; lead_row: number | null;
+  lead_org: string; lead_name: string; to_addr: string; subject: string; body: string;
+  status: string; scheduled_at: string | null; sent_at: string | null; message_id: string | null;
+  attempts: number; last_error: string | null; created_at: string;
+}
+export interface ReplyRow {
+  id: number; mailbox_id: number; email_id: number | null; lead_tab: string | null; lead_key: string | null;
+  lead_row: number | null; lead_org: string | null; kind: "reply" | "bounce" | "flagged";
+  from_addr: string; subject: string; body_text: string; message_id: string; received_at: string;
+  category: string | null; category_source: string | null; reviewed: number; created_at: string;
+}
+
+/** Statuses that mean "this Lead is already in a Campaign". */
+export const LIVE_EMAIL_STATUSES = ["draft", "confirmed", "scheduled", "sending", "sent", "bounced"];
+export const PENDING_STATUSES = ["draft", "confirmed", "scheduled"];

@@ -1,0 +1,137 @@
+// End-to-end flow against a local SMTP server: confirm → schedule → send → follow-up in thread →
+// reply / out-of-office / bounce handling. Sheets and LLM are not configured, so sheet writes
+// stay queued (and are asserted as queued) and replies stay unclassified.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SMTPServer } from "smtp-server";
+import { simpleParser, type ParsedMail } from "mailparser";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outreach-flow-"));
+process.env.DATA_DIR = dir;
+process.env.APP_SECRET = "flow-test-secret-0123456789";
+delete process.env.SHEET_ID;
+
+const { all, get, run } = await import("../lib/db.ts");
+const { createMailbox } = await import("../lib/mailboxes.ts");
+const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup } = await import("../lib/campaigns.ts");
+const { sendDue } = await import("../lib/sender.ts");
+const { processInbound } = await import("../lib/replies.ts");
+const { isSuppressed } = await import("../lib/suppression.ts");
+
+const received: ParsedMail[] = [];
+let server: SMTPServer;
+let port = 0;
+
+before(async () => {
+  server = new SMTPServer({
+    secure: false,
+    disabledCommands: ["STARTTLS"],
+    allowInsecureAuth: true,
+    onAuth: (_a, _s, cb) => cb(null, { user: "ok" }),
+    onRcptTo: (addr, _s, cb) => (addr.address.startsWith("reject") ? cb(Object.assign(new Error("No such user"), { responseCode: 550 })) : cb()),
+    onData: (stream, _s, cb) => {
+      simpleParser(stream).then((m) => { received.push(m); cb(); }, cb);
+    },
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  port = (server.server.address() as { port: number }).port;
+});
+
+after(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+});
+
+function seedEmail(campaignId: number, to: string, key: string) {
+  return run(
+    `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, subject, body, status)
+     VALUES (?, 'first', 'Gulf Marketplaces', ?, 5, 'Org', 'Name', ?, 'Hatem, a quick chat', 'Hi there', 'draft')`,
+    campaignId, key, to,
+  ).lastInsertRowid;
+}
+
+const raw = (s: string) => simpleParser(s.replace(/\n/g, "\r\n"));
+
+test("full send → follow-up → reply / OOO / bounce flow", async () => {
+  const mb1 = createMailbox({ email: "maaz@synconnekt.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const mb2 = createMailbox({ email: "maaz@gmail.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const cid = createCampaign("Flow");
+  setCampaignMailboxes(cid, [mb1, mb2]);
+
+  // a Mailbox can't join a second active campaign
+  const other = createCampaign("Other");
+  assert.throws(() => setCampaignMailboxes(other, [mb1]), /already used/);
+
+  const ids = ["a@lead.test", "b@lead.test", "c@lead.test", "reject@lead.test"].map((to, i) => seedEmail(cid, to, `lead.test|${i}`));
+  assert.equal(confirm(cid, "all"), 4);
+  const split = all<{ mailbox_id: number; n: number }>("SELECT mailbox_id, COUNT(*) n FROM emails GROUP BY mailbox_id");
+  assert.deepEqual(split.map((s) => s.n), [2, 2], "equal split across Mailboxes");
+
+  const r = schedule(cid, new Date(Date.now() - 1000).toISOString(), new Date(Date.now() + 3600_000).toISOString(), false);
+  assert.ok(r.applied);
+  run("UPDATE emails SET scheduled_at = ? WHERE status = 'scheduled'", new Date(Date.now() - 1000).toISOString());
+
+  // one send per Mailbox per tick
+  await sendDue();
+  assert.equal(all("SELECT id FROM emails WHERE status IN ('sent','bounced')").length, 2);
+  await sendDue();
+  const statuses = Object.fromEntries(all<{ to_addr: string; status: string }>("SELECT to_addr, status FROM emails").map((e) => [e.to_addr, e.status]));
+  assert.equal(statuses["a@lead.test"], "sent");
+  assert.equal(statuses["reject@lead.test"], "bounced", "5xx at RCPT is a bounce, not retried");
+  assert.ok(isSuppressed("reject@lead.test"));
+  assert.equal(received.length, 3);
+  assert.ok(get<{ n: number }>("SELECT COUNT(*) n FROM sheet_writes")!.n >= 3, "email_sent ticks are queued for the sheet");
+
+  // manual follow-up goes out from the same Mailbox, in the same thread, even if the campaign is paused
+  const first = get<{ id: number; message_id: string; mailbox_id: number }>("SELECT * FROM emails WHERE to_addr = 'a@lead.test'")!;
+  run("UPDATE campaigns SET status = 'paused' WHERE id = ?", cid);
+  const fid = manualFollowup(first.id, "just bumping this");
+  await sendDue();
+  const fu = get<{ status: string; mailbox_id: number; subject: string }>("SELECT * FROM emails WHERE id = ?", fid)!;
+  assert.equal(fu.status, "sent");
+  assert.equal(fu.mailbox_id, first.mailbox_id);
+  assert.equal(fu.subject, "Re: Hatem, a quick chat");
+  const fuMsg = received[received.length - 1];
+  assert.equal(fuMsg.inReplyTo, first.message_id);
+  assert.ok(String(fuMsg.references).includes(first.message_id));
+  assert.ok(all<{ updates: string }>("SELECT updates FROM sheet_writes").some((w) => w.updates.includes("followup_sent")));
+
+  const mbRow = get<import("../lib/db.ts").MailboxRow>("SELECT * FROM mailboxes WHERE id = ?", mb1)!;
+  const own = new Set(["maaz@synconnekt.test", "maaz@gmail.test"]);
+
+  // out-of-office: recorded, not a Reply, nothing ticked
+  await processInbound(mbRow, await raw(`From: B <b@lead.test>\nTo: maaz@synconnekt.test\nSubject: Out of office\nAuto-Submitted: auto-replied\nMessage-ID: <ooo1@lead.test>\n\nAway until Monday`), 1, own);
+  const ooo = get<{ kind: string; category: string }>("SELECT * FROM replies WHERE message_id = '<ooo1@lead.test>'")!;
+  assert.equal(ooo.category, "out_of_office");
+  assert.ok(!all<{ updates: string }>("SELECT updates FROM sheet_writes WHERE lead_key = 'lead.test|1'").some((w) => w.updates.includes("email_reply")));
+
+  // pending follow-up for C gets cancelled when C replies
+  const cFirst = get<{ id: number }>("SELECT id FROM emails WHERE to_addr = 'c@lead.test'")!;
+  const pending = manualFollowup(cFirst.id, "later bump");
+  run("UPDATE emails SET scheduled_at = ? WHERE id = ?", new Date(Date.now() + 86_400_000).toISOString(), pending);
+  await processInbound(mbRow, await raw(`From: C <C@Lead.test>\nTo: maaz@synconnekt.test\nSubject: Re: Hatem, a quick chat\nMessage-ID: <rep1@lead.test>\n\nyes send the video`), 2, own);
+  const rep = get<{ kind: string; category: string | null }>("SELECT * FROM replies WHERE message_id = '<rep1@lead.test>'")!;
+  assert.equal(rep.kind, "reply");
+  assert.equal(rep.category, null, "no LLM configured → unclassified");
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", pending)!.status, "cancelled");
+  assert.ok(all<{ updates: string }>("SELECT updates FROM sheet_writes WHERE lead_key = 'lead.test|2'").some((w) => w.updates.includes("email_reply")));
+
+  // the same message seen twice is stored once
+  await processInbound(mbRow, await raw(`From: C <c@lead.test>\nTo: maaz@synconnekt.test\nSubject: Re: x\nMessage-ID: <rep1@lead.test>\n\nyes`), 3, own);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM replies WHERE message_id = '<rep1@lead.test>'")!.n, 1);
+
+  // someone else at the same company domain is flagged, not counted
+  await processInbound(mbRow, await raw(`From: Boss <boss@lead.test>\nTo: maaz@synconnekt.test\nSubject: hello\nMessage-ID: <flag1@lead.test>\n\nwho are you`), 4, own);
+  assert.equal(get<{ kind: string }>("SELECT kind FROM replies WHERE message_id = '<flag1@lead.test>'")!.kind, "flagged");
+
+  // DSN bounce for B → bounced + suppressed
+  await processInbound(mbRow, await raw(`From: Mail Delivery Subsystem <mailer-daemon@mx.test>\nTo: maaz@synconnekt.test\nSubject: Delivery Status Notification (Failure)\nMessage-ID: <dsn1@mx.test>\n\nFinal-Recipient: rfc822; b@lead.test\nAction: failed\nStatus: 5.1.1`), 5, own);
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE to_addr = 'b@lead.test' AND kind = 'first'")!.status, "bounced");
+  assert.ok(isSuppressed("b@lead.test"));
+
+  // mail from our own Mailboxes is ignored
+  await processInbound(mbRow, await raw(`From: maaz@gmail.test\nTo: maaz@synconnekt.test\nSubject: test\nMessage-ID: <own@x>\n\nhi`), 6, own);
+  assert.equal(get("SELECT 1 FROM replies WHERE message_id = '<own@x>'"), undefined);
+});

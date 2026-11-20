@@ -1,0 +1,20 @@
+# Lives on the VM in ~/outreach next to .env (copy of .env.example, filled in).
+# The app is never exposed directly: cloudflared opens an outbound tunnel and
+# Cloudflare Access puts an email-code login in front of it.
+services:
+  app:
+    image: ghcr.io/${GHCR_OWNER}/outreach-app:latest
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    mem_limit: 640m
+
+  cloudflared:
+    image: cloudflare/cloudflared:2025.11.1
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on:
+      - app

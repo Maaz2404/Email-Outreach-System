@@ -1,0 +1,352 @@
+// Campaigns: Drafting brief, Mailboxes, Drafts → confirmed → scheduled.
+import { all, get, run, tx, nowIso, LIVE_EMAIL_STATUSES, type CampaignRow, type EmailRow } from "./db.ts";
+import { COL, isChecked } from "./sheetSchema.ts";
+import { findLead, readLeadList } from "./sheets.ts";
+import { isValidEmail, normalizeEmail } from "./leadIdentity.ts";
+import { isSuppressed } from "./suppression.ts";
+import { assignEqually, dailyVolumeWarnings, randomTimes } from "./schedule.ts";
+import { buildDraftMessages, extractJson, type DraftingBrief } from "./prompts.ts";
+import { chat } from "./llm.ts";
+
+export function senderFirstName(): string {
+  return process.env.SENDER_FIRST_NAME || "Maaz";
+}
+
+export function getCampaign(id: number): CampaignRow {
+  const c = get<CampaignRow>("SELECT * FROM campaigns WHERE id = ?", id);
+  if (!c) throw new Error("Campaign not found");
+  return c;
+}
+
+export function briefOf(c: CampaignRow): DraftingBrief {
+  return {
+    method: c.method,
+    personalisation: c.personalisation,
+    who_am_i: c.who_am_i,
+    offer: c.offer,
+    cta: c.cta,
+    example_email: c.example_email,
+    model_emails: JSON.parse(c.model_emails || "[]"),
+  };
+}
+
+export function listCampaigns() {
+  return all<CampaignRow & { drafts: number; queued: number; sent: number; mailboxes: string | null }>(
+    `SELECT c.*,
+       (SELECT COUNT(*) FROM emails e WHERE e.campaign_id = c.id AND e.status IN ('draft','generating')) AS drafts,
+       (SELECT COUNT(*) FROM emails e WHERE e.campaign_id = c.id AND e.status IN ('confirmed','scheduled','sending')) AS queued,
+       (SELECT COUNT(*) FROM emails e WHERE e.campaign_id = c.id AND e.status IN ('sent','bounced')) AS sent,
+       (SELECT GROUP_CONCAT(m.email, ', ') FROM campaign_mailboxes cm JOIN mailboxes m ON m.id = cm.mailbox_id WHERE cm.campaign_id = c.id) AS mailboxes
+     FROM campaigns c ORDER BY c.status = 'archived', c.id DESC`,
+  );
+}
+
+export function createCampaign(name: string): number {
+  if (!name.trim()) throw new Error("Name is required");
+  return run("INSERT INTO campaigns (name) VALUES (?)", name.trim()).lastInsertRowid;
+}
+
+const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "followup_brief"] as const;
+
+export function updateCampaign(id: number, patch: Record<string, unknown>): void {
+  getCampaign(id);
+  for (const k of EDITABLE) {
+    if (patch[k] === undefined) continue;
+    if (k === "method" && !["four_step", "example"].includes(String(patch[k]))) throw new Error("Invalid method");
+    run(`UPDATE campaigns SET ${k} = ? WHERE id = ?`, String(patch[k]), id);
+  }
+  if (patch.model_emails !== undefined) {
+    const list = (patch.model_emails as unknown[]).map(String).filter((s) => s.trim());
+    run("UPDATE campaigns SET model_emails = ? WHERE id = ?", JSON.stringify(list), id);
+  }
+}
+
+export function campaignMailboxIds(id: number): number[] {
+  return all<{ mailbox_id: number }>("SELECT mailbox_id FROM campaign_mailboxes WHERE campaign_id = ? ORDER BY mailbox_id", id).map((r) => r.mailbox_id);
+}
+
+/** A Mailbox belongs to at most one non-archived Campaign. */
+export function setCampaignMailboxes(id: number, mailboxIds: number[]): void {
+  const c = getCampaign(id);
+  if (c.status === "archived") throw new Error("Campaign is archived");
+  for (const m of mailboxIds) {
+    const other = get<{ name: string }>(
+      `SELECT c.name FROM campaign_mailboxes cm JOIN campaigns c ON c.id = cm.campaign_id
+       WHERE cm.mailbox_id = ? AND cm.campaign_id != ? AND c.status != 'archived'`,
+      m, id,
+    );
+    if (other) throw new Error(`That Mailbox is already used by campaign "${other.name}".`);
+  }
+  tx(() => {
+    const removed = campaignMailboxIds(id).filter((m) => !mailboxIds.includes(m));
+    run("DELETE FROM campaign_mailboxes WHERE campaign_id = ?", id);
+    for (const m of mailboxIds) run("INSERT INTO campaign_mailboxes (campaign_id, mailbox_id) VALUES (?, ?)", id, m);
+    // first emails on a removed Mailbox move to the remaining ones (follow-ups can't change Mailbox)
+    for (const m of removed) moveFirstEmails(id, m, mailboxIds);
+  });
+}
+
+function moveFirstEmails(campaignId: number, fromMailbox: number, targets: number[]): number {
+  const pending = all<{ id: number }>(
+    "SELECT id FROM emails WHERE campaign_id = ? AND mailbox_id = ? AND kind = 'first' AND status IN ('confirmed','scheduled')",
+    campaignId, fromMailbox,
+  ).map((r) => r.id);
+  if (targets.length === 0) {
+    run("UPDATE emails SET mailbox_id = NULL, status = 'confirmed', scheduled_at = NULL WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(pending));
+    return pending.length;
+  }
+  const assign = assignEqually(pending, targets, mailboxLoad(campaignId, targets));
+  for (const [emailId, mb] of assign) run("UPDATE emails SET mailbox_id = ? WHERE id = ?", mb, emailId);
+  return pending.length;
+}
+
+/** "Reassign to other Mailboxes" for a failing Mailbox. */
+export function reassignFromMailbox(campaignId: number, fromMailbox: number): number {
+  const targets = all<{ id: number }>(
+    `SELECT m.id FROM campaign_mailboxes cm JOIN mailboxes m ON m.id = cm.mailbox_id
+     WHERE cm.campaign_id = ? AND m.id != ? AND m.status = 'ok'`,
+    campaignId, fromMailbox,
+  ).map((r) => r.id);
+  if (targets.length === 0) throw new Error("No other healthy Mailbox in this campaign.");
+  return tx(() => moveFirstEmails(campaignId, fromMailbox, targets));
+}
+
+function mailboxLoad(campaignId: number, mailboxIds: number[]): Map<number, number> {
+  const rows = all<{ mailbox_id: number; n: number }>(
+    "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND mailbox_id IS NOT NULL AND status NOT IN ('cancelled','draft','generating') GROUP BY mailbox_id",
+    campaignId,
+  );
+  const m = new Map(mailboxIds.map((id) => [id, 0]));
+  for (const r of rows) if (m.has(r.mailbox_id)) m.set(r.mailbox_id, r.n);
+  return m;
+}
+
+// ---- drafting ----
+
+export interface Rejection {
+  key: string;
+  name: string;
+  reason: string;
+}
+
+export async function draftLeads(campaignId: number, tab: string, refs: { key: string }[]): Promise<{ created: number; rejected: Rejection[] }> {
+  const c = getCampaign(campaignId);
+  if (c.status === "archived") throw new Error("Campaign is archived");
+  const list = await readLeadList(tab, { force: true });
+  const rejected: Rejection[] = [];
+  const toCreate: { key: string; row: number; org: string; name: string; to: string }[] = [];
+  const seen = new Set<string>();
+
+  for (const { key } of refs) {
+    const lead = findLead(list, key);
+    const name = lead?.fields[COL.contact] || key;
+    if (!lead) { rejected.push({ key, name, reason: "Not found on the sheet (refresh and retry)" }); continue; }
+    const to = normalizeEmail(lead.fields[COL.email] ?? "");
+    if (!isValidEmail(to)) { rejected.push({ key, name, reason: `No valid email (${lead.fields[COL.email] || "blank"})` }); continue; }
+    if (isChecked(lead.fields[COL.emailSent])) { rejected.push({ key, name, reason: "email_sent is already ticked" }); continue; }
+    if (isSuppressed(to)) { rejected.push({ key, name, reason: "On the Suppression list" }); continue; }
+    const live = get<{ name: string }>(
+      `SELECT c.name FROM emails e JOIN campaigns c ON c.id = e.campaign_id
+       WHERE (e.to_addr = ? OR (e.lead_tab = ? AND e.lead_key = ?)) AND e.status IN (${LIVE_EMAIL_STATUSES.map(() => "?").join(",")}, 'generating') LIMIT 1`,
+      to, tab, key, ...LIVE_EMAIL_STATUSES,
+    );
+    if (live) { rejected.push({ key, name, reason: `Already in campaign "${live.name}"` }); continue; }
+    if (seen.has(to)) { rejected.push({ key, name, reason: "Duplicate address in this selection" }); continue; }
+    seen.add(to);
+    toCreate.push({ key, row: lead.row, org: lead.fields[COL.org] ?? "", name: lead.fields[COL.contact] ?? "", to });
+  }
+
+  const ids = tx(() =>
+    toCreate.map(
+      (l) =>
+        run(
+          `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, status)
+           VALUES (?, 'first', ?, ?, ?, ?, ?, ?, 'generating')`,
+          campaignId, tab, l.key, l.row, l.org, l.name, l.to,
+        ).lastInsertRowid,
+    ),
+  );
+  void generateDrafts(ids);
+  return { created: ids.length, rejected };
+}
+
+let queue: number[] = [];
+let working = false;
+
+/** Background LLM generation (keeps HTTP requests short; the UI polls). */
+export async function generateDrafts(ids: number[]): Promise<void> {
+  queue.push(...ids);
+  if (working) return;
+  working = true;
+  try {
+    while (queue.length) {
+      const id = queue.shift()!;
+      await generateOne(id).catch((e) =>
+        run("UPDATE emails SET status = 'draft', last_error = ? WHERE id = ?", `Drafting failed: ${(e as Error).message}`.slice(0, 500), id),
+      );
+    }
+  } finally {
+    working = false;
+  }
+}
+
+async function generateOne(id: number): Promise<void> {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", id);
+  if (!e || e.status !== "generating") return;
+  const c = getCampaign(e.campaign_id);
+  const list = await readLeadList(e.lead_tab);
+  const lead = findLead(list, e.lead_key);
+  if (!lead) throw new Error("Lead no longer on the sheet");
+  const content = await chat(buildDraftMessages(briefOf(c), lead.fields, senderFirstName()));
+  const out = extractJson<{ subject?: string; body?: string }>(content);
+  if (!out?.body) throw new Error("LLM did not return a subject/body JSON");
+  run(
+    "UPDATE emails SET subject = ?, body = ?, status = 'draft', last_error = NULL WHERE id = ? AND status = 'generating'",
+    String(out.subject ?? "").trim(), String(out.body).trim(), id,
+  );
+}
+
+export function regenerate(emailId: number): void {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", emailId);
+  if (!e || !["draft", "confirmed"].includes(e.status) || e.kind !== "first") throw new Error("Only first-email Drafts can be regenerated");
+  run("UPDATE emails SET status = 'generating', mailbox_id = NULL, last_error = NULL WHERE id = ?", emailId);
+  void generateDrafts([emailId]);
+}
+
+export function updateEmail(emailId: number, patch: { subject?: string; body?: string; to_addr?: string }): void {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", emailId);
+  if (!e || !["draft", "confirmed", "scheduled", "failed"].includes(e.status)) throw new Error("This email can no longer be edited");
+  if (patch.to_addr !== undefined && !isValidEmail(patch.to_addr)) throw new Error("Invalid address");
+  run(
+    "UPDATE emails SET subject = ?, body = ?, to_addr = ? WHERE id = ?",
+    patch.subject ?? e.subject, patch.body ?? e.body, patch.to_addr ? normalizeEmail(patch.to_addr) : e.to_addr, emailId,
+  );
+}
+
+/** Remove an unsent email (frees the Lead for another Campaign). */
+export function discardEmail(emailId: number): void {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", emailId);
+  if (!e) return;
+  if (["sent", "bounced", "sending"].includes(e.status)) throw new Error("Sent emails can't be discarded");
+  run("DELETE FROM emails WHERE id = ?", emailId);
+}
+
+/** Retry a failed email: back to confirmed, ready to be scheduled again. */
+export function retryFailed(emailId: number): void {
+  run("UPDATE emails SET status = 'confirmed', attempts = 0, last_error = NULL, scheduled_at = NULL WHERE id = ? AND status = 'failed'", emailId);
+}
+
+export function confirm(campaignId: number, ids: number[] | "all"): number {
+  const mailboxes = campaignMailboxIds(campaignId);
+  if (mailboxes.length === 0) throw new Error("Pick at least one Mailbox for this campaign first.");
+  const drafts = all<{ id: number }>(
+    "SELECT id FROM emails WHERE campaign_id = ? AND status = 'draft' AND body != '' AND subject != '' ORDER BY id",
+    campaignId,
+  ).map((r) => r.id).filter((id) => ids === "all" || ids.includes(id));
+  return tx(() => {
+    const assign = assignEqually(drafts, mailboxes, mailboxLoad(campaignId, mailboxes));
+    for (const [id, mb] of assign) run("UPDATE emails SET status = 'confirmed', mailbox_id = ? WHERE id = ?", mb, id);
+    return drafts.length;
+  });
+}
+
+export function unconfirm(emailId: number): void {
+  run("UPDATE emails SET status = 'draft', mailbox_id = NULL, scheduled_at = NULL WHERE id = ? AND status IN ('confirmed','scheduled') AND kind = 'first'", emailId);
+}
+
+/**
+ * Give every confirmed (and not-yet-sent scheduled) first email a random time inside the period,
+ * per Mailbox. Returns warnings instead of applying when a Mailbox would exceed DAILY_WARN/day.
+ */
+export function schedule(campaignId: number, startIso: string, endIso: string, force: boolean) {
+  const c = getCampaign(campaignId);
+  if (c.status === "archived") throw new Error("Campaign is archived");
+  const start = new Date(startIso);
+  const end = new Date(endIso);
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) throw new Error("Invalid period");
+  if (end <= start) throw new Error("Period end must be after its start");
+  if (end.getTime() < Date.now()) throw new Error("Period is in the past");
+
+  const mailboxes = campaignMailboxIds(campaignId);
+  const pending = all<{ id: number; mailbox_id: number | null }>(
+    "SELECT id, mailbox_id FROM emails WHERE campaign_id = ? AND kind = 'first' AND status IN ('confirmed','scheduled') ORDER BY id",
+    campaignId,
+  );
+  if (pending.length === 0) throw new Error("Nothing to schedule: confirm some Drafts first.");
+
+  // any email whose Mailbox left the campaign gets a new one
+  const orphans = pending.filter((p) => p.mailbox_id === null || !mailboxes.includes(p.mailbox_id));
+  const reassigned = orphans.length ? assignEqually(orphans.map((o) => o.id), mailboxes, mailboxLoad(campaignId, mailboxes)) : new Map();
+  const byMailbox = new Map<number, number[]>();
+  for (const p of pending) {
+    const mb = reassigned.get(p.id) ?? p.mailbox_id!;
+    byMailbox.set(mb, [...(byMailbox.get(mb) ?? []), p.id]);
+  }
+
+  const effectiveStart = new Date(Math.max(start.getTime(), Date.now()));
+  const threshold = Number(process.env.DAILY_WARN || 50);
+  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length])), effectiveStart, end, threshold).map((w) => ({
+    ...w,
+    email: get<{ email: string }>("SELECT email FROM mailboxes WHERE id = ?", w.mailboxId)?.email ?? String(w.mailboxId),
+  }));
+  if (warnings.length && !force) return { applied: false, warnings, count: pending.length };
+
+  tx(() => {
+    for (const [mb, ids] of byMailbox) {
+      const times = randomTimes(ids.length, effectiveStart, end);
+      ids.forEach((id, i) => run("UPDATE emails SET mailbox_id = ?, status = 'scheduled', scheduled_at = ?, last_error = NULL WHERE id = ?", mb, times[i].toISOString(), id));
+    }
+    run("UPDATE campaigns SET status = 'running', period_start = ?, period_end = ? WHERE id = ?", effectiveStart.toISOString(), end.toISOString(), campaignId);
+  });
+  return { applied: true, warnings, count: pending.length };
+}
+
+export function setState(campaignId: number, action: "pause" | "resume" | "archive"): void {
+  const c = getCampaign(campaignId);
+  if (action === "pause" && c.status === "running") run("UPDATE campaigns SET status = 'paused' WHERE id = ?", campaignId);
+  else if (action === "resume" && c.status === "paused") run("UPDATE campaigns SET status = 'running' WHERE id = ?", campaignId);
+  else if (action === "archive") {
+    tx(() => {
+      run("UPDATE emails SET status = 'cancelled' WHERE campaign_id = ? AND status IN ('draft','generating','confirmed','scheduled')", campaignId);
+      run("UPDATE campaigns SET status = 'archived' WHERE id = ?", campaignId);
+    });
+  } else throw new Error(`Can't ${action} a campaign that is ${c.status}`);
+}
+
+/** Manual follow-up: typed by hand, sent ASAP from the same Mailbox in the same thread. */
+export function manualFollowup(parentId: number, body: string, subject?: string): number {
+  const parent = get<EmailRow>("SELECT * FROM emails WHERE id = ?", parentId);
+  if (!parent || parent.status !== "sent") throw new Error("Follow-ups can only be sent on a sent email");
+  if (!body.trim()) throw new Error("Follow-up text is empty");
+  if (isSuppressed(parent.to_addr)) throw new Error("That address is on the Suppression list");
+  const root = rootOf(parent);
+  const subj = subject?.trim() || (/^re:/i.test(root.subject) ? root.subject : `Re: ${root.subject}`);
+  return run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, subject, body, status, scheduled_at)
+     VALUES (?, ?, 'followup', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)`,
+    parent.campaign_id, parent.mailbox_id, parent.id, parent.lead_tab, parent.lead_key, parent.lead_row, parent.lead_org, parent.lead_name,
+    parent.to_addr, subj, body.trim(), nowIso(),
+  ).lastInsertRowid;
+}
+
+export function rootOf(e: EmailRow): EmailRow {
+  let cur = e;
+  while (cur.parent_email_id) {
+    const p = get<EmailRow>("SELECT * FROM emails WHERE id = ?", cur.parent_email_id);
+    if (!p) break;
+    cur = p;
+  }
+  return cur;
+}
+
+export function campaignDetail(id: number) {
+  const c = getCampaign(id);
+  const emails = all<EmailRow & { mailbox_email: string | null; replied: number }>(
+    `SELECT e.*, m.email AS mailbox_email,
+       EXISTS (SELECT 1 FROM replies r WHERE r.lead_key = e.lead_key AND r.lead_tab = e.lead_tab AND r.kind = 'reply') AS replied
+     FROM emails e LEFT JOIN mailboxes m ON m.id = e.mailbox_id
+     WHERE e.campaign_id = ? AND e.status != 'cancelled' ORDER BY COALESCE(e.scheduled_at, e.created_at), e.id`,
+    id,
+  );
+  return { campaign: { ...c, model_emails: JSON.parse(c.model_emails || "[]") as string[] }, mailboxIds: campaignMailboxIds(id), emails };
+}
