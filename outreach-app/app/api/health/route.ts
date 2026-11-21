@@ -7,7 +7,7 @@ import { all } from "@/lib/db.ts";
 
 export const GET = handle(() => ({
   sheets: { configured: sheetsConfigured(), serviceAccount: serviceAccountEmail(), pendingWrites: pendingSheetWrites() },
-  llm: providers().map((p) => `${p.name} (${p.model})`),
+  llm: providers().map((p) => `${p.name} (${p.models.join(", ")})`),
   scheduler: schedulerStatus(),
   appSecret: Boolean(process.env.APP_SECRET && process.env.APP_SECRET.length >= 16),
   mailboxErrors: all<{ email: string; last_error: string }>("SELECT email, last_error FROM mailboxes WHERE status = 'error'"),

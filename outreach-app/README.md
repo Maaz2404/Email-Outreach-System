@@ -1,6 +1,6 @@
 # Outreach app
 
-Single-user cold-email tool for the Lead Engine sheet. Scope: `../docs/scope.md`. Terms: `../GLOSSARY.md`. Hosting decision: `../docs/adr/0001-free-gcp-vm-behind-cloudflare-tunnel.md`.
+Single-user cold-email tool for the Lead Engine sheet. Scope: `../docs/scope.md`. Terms: `../GLOSSARY.md`. Hosting: `../docs/adr/0002-azure-for-students-vm.md`.
 
 **Flow:** Leads (live from the sheet) → select → **Draft** into a Campaign (free LLM + the Campaign's Drafting brief) → review → **Confirm** → **Schedule** (random intervals in a period, split equally across the Campaign's Mailboxes) → sent → replies picked up over IMAP, categorised, and ticked on the sheet.
 
@@ -25,10 +25,11 @@ Single-user cold-email tool for the Lead Engine sheet. Scope: `../docs/scope.md`
    2. Enable the **Google Sheets API**.
    3. Go to IAM → Service accounts → create one, then Keys → add a JSON key.
    4. Share the Lead Engine sheet with the service account's `client_email` as **Editor**.
-2. **LLM keys (free).** Add at least one; the app tries them in this order:
-   - build.nvidia.com → `NVIDIA_API_KEY`
-   - console.groq.com → `GROQ_API_KEY`
-   - openrouter.ai → `OPENROUTER_API_KEY`
+2. **LLM keys (free).** Add at least one. The app tries them in this order, and each provider's models left to right (comma lists in `*_MODELS`). A model that returns 429/503 is skipped for a couple of minutes, and one that returns 403/404 (promo ended) is skipped for 6 hours.
+   - platform.experientiallabs.ai → `EXPERIENTIAL_LABS_API_KEY`, default `gpt-6-luna:free`. The app forces `:free` on every model so it can never bill credits; set `EXPERIENTIAL_LABS_ALLOW_PAID=1` to lift that. Free promos change often: `GET https://api.experientiallabs.ai/v1/models` with your key lists the models, and a `403 model_not_granted` means that one isn't free for you.
+   - aistudio.google.com → `GEMINI_API_KEY`, default `gemini-3.5-flash-lite,gemini-4-hydrogen`. Google may use free-tier prompts for training, so it comes second.
+   - console.groq.com → `GROQ_API_KEY`, default `qwen/qwen3.8-27b,openai/gpt-oss-120b`.
+   - OpenRouter, NVIDIA and a custom OpenAI-compatible endpoint are also supported (see `.env.example`).
 3. **Mailboxes.** You add these in the app (**Mailboxes → Connect**):
    - **Hostinger** (`maaz@synconnekt.com`): use the "hostinger" preset and the mailbox password. Leave "Copy to Sent" on.
    - **Gmail** (`maazahmad2404@gmail.com`): turn on 2-Step Verification, then create an app password at myaccount.google.com/apppasswords. Use the "gmail" preset. Free Gmail is capped at 500 emails a day, so keep cold volume low.
@@ -36,7 +37,7 @@ Single-user cold-email tool for the Lead Engine sheet. Scope: `../docs/scope.md`
 ## Run locally
 
 ```bash
-cp .env.example .env.local   # fill APP_SECRET, SHEET_ID, GOOGLE_SERVICE_ACCOUNT_FILE (path to the JSON), an LLM key
+cp .env.example .env.local   # fill APP_SECRET, SHEET_ID, GOOGLE_SERVICE_ACCOUNT_FILE (path to the JSON), an LLM key. Next.js reads env from outreach-app/, not the repo root.
 npm install
 npm run dev                  # http://localhost:3000
 npm test                     # unit + end-to-end flow tests (local SMTP server)
@@ -44,51 +45,28 @@ npm test                     # unit + end-to-end flow tests (local SMTP server)
 
 Only one running instance should own the scheduler. If you run a second copy against the same mailboxes, start it with `DISABLE_SCHEDULER=1`.
 
-## Deploy: free Google Cloud e2-micro + Cloudflare Tunnel
+## Deploy: Azure for Students VM (free, no card)
 
-1. **VM.** Compute Engine → create instance:
-   - **e2-micro**, region **us-central1** (or us-west1 / us-east1; only these are free).
-   - Debian 12, 30 GB *standard* persistent disk.
-   - No HTTP/HTTPS firewall rules are needed.
+Why Azure: Google Cloud and Oracle need a card, and the free PaaS tiers (Render, Hugging Face, Railway) block SMTP or sleep. See `../docs/adr/0002-azure-for-students-vm.md`.
 
-   Then SSH in and run:
-   ```bash
-   curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker $USER   # log out/in after this
-   sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
-   echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-   mkdir -p ~/outreach/data
-   ```
-   Copy `deploy/docker-compose.yml` to `~/outreach/` and put a filled-in `.env` (from `.env.example`) next to it.
-   - Set `DATA_DIR=/data`.
-   - Paste the service-account JSON on one line as `GOOGLE_SERVICE_ACCOUNT_JSON=...`.
-   - Add `GHCR_OWNER=<your GitHub username, lower-case>`.
-   - Add `TUNNEL_TOKEN=<from step 2>`.
+1. **Sign up** at azure.microsoft.com/free/students with your university email. No card is needed. You get $100 credit plus 12 months of free B-series VM hours, renewable each year while you're a student.
+2. **Log in once.** The Azure CLI is installed. Open a new terminal and run `az login`, which opens a browser.
+3. **Create the VM.** Run `bash outreach-app/deploy/azure/provision.sh`.
+   - It tries free sizes (B2ats v2, B1s, B2pts v2) across regions until the student policy allows one.
+   - It creates an SSH key at `~/.ssh/outreach_azure`.
+   - First boot installs Node 24, 2 GB swap, a systemd service and a nightly backup cron (03:00, 14 kept in `/var/lib/outreach/backups`).
+   - Only SSH (key-only) is open on the VM.
+4. **Deploy and update.** Run `bash outreach-app/deploy/azure/deploy.sh` each time.
+   - It uploads the source plus `.env.local` (paths rewritten for the server) and the service-account key.
+   - It builds on the VM, swaps in the new version and restarts it.
+   - The SQLite data in `/var/lib/outreach` is never touched.
+5. **Use it.** Run `bash outreach-app/deploy/azure/open.sh`, which opens http://localhost:3100 through an SSH tunnel.
+   - The app listens only on the VM's localhost, so no domain, login page or firewall rule is needed.
+   - `open.sh logs` follows the logs.
 
-   Fix ownership of the data folder: `sudo chown -R 1000:1000 ~/outreach/data`.
+**Once the VM is live, it owns sending.** Run any local copy with `DISABLE_SCHEDULER=1` so two schedulers never use the same mailboxes.
 
-   If the image is private, run `docker login ghcr.io` with a GitHub token that has `read:packages`.
-2. **Cloudflare Tunnel.** This needs a domain whose DNS is on Cloudflare.
-   1. Go to one.dash.cloudflare.com → Networks → Tunnels → **Create tunnel** (cloudflared) and copy the token into `TUNNEL_TOKEN`.
-   2. Add a public hostname such as `outreach.yourdomain.com`, with service `http://app:3000`.
-3. **Cloudflare Access (login).**
-   1. Go to Zero Trust → Access → Applications → **Add a self-hosted app** for that hostname.
-   2. Add a policy: **Allow**, Include → **Emails** → your address only.
-   3. Turn on the One-time PIN login method.
-   4. Don't use an "Everyone" rule.
-4. **GitHub auto-deploy.**
-   1. Push this repo to GitHub.
-   2. Add repo secrets: `VM_HOST` (the VM's external IP), `VM_USER`, `VM_SSH_KEY` (a private key whose public key is in the VM's `~/.ssh/authorized_keys`).
-   3. Every push to `main` that touches `outreach-app/` runs `.github/workflows/outreach-app.yml`. It runs the tests, builds the image on GitHub (never on the VM), pushes it to GHCR, then the VM runs `docker compose pull && up -d`.
-   4. For the first deploy, run the workflow manually (Actions → outreach-app → Run workflow).
-5. **Nightly backup.** Run `crontab -e` and add:
-   ```
-   0 3 * * * cd ~/outreach && docker compose exec -T app node scripts/backup.mjs >> backup.log 2>&1
-   ```
-   This keeps 14 daily snapshots in `~/outreach/data/backups`. To copy them off the VM as well, install `rclone`, run `rclone config` with your Google account, and append `&& rclone copy data/backups gdrive:outreach-backups`.
-
-Useful commands on the VM:
-- `docker compose logs -f app` shows send, IMAP and scheduler logs.
-- `docker compose restart app`.
+The Docker files (`Dockerfile`, `deploy/docker-compose.yml`, `.github/workflows/outreach-app.yml`) are kept for any Docker host, but the Azure scripts don't use them.
 
 ## Switching over from the old outbox (`../outreach/app`)
 

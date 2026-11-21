@@ -97,7 +97,10 @@ function renderEditor() {
   $('#pane').innerHTML = `
     <label>To</label><input id="to" value="${esc(d.to)}">
     <label>Subject</label><input id="subject" value="${esc(d.subject)}">
-    <label>Body</label><textarea id="body">${esc(d.body)}</textarea>
+    <label>Body <span class="muted">(links: write [label](https://...) and it is sent as a real hyperlink)</span></label>
+    <textarea id="body">${esc(d.body)}</textarea>
+    <label>Preview (how the link will look)</label>
+    <div id="preview" class="box" style="font-size:14px"></div>
     <div class="row">
       <button id="confirm" class="primary">Confirm &rarr; add to queue</button>
       <button id="save">Save edits</button>
@@ -109,6 +112,10 @@ function renderEditor() {
       <button id="test">Send test</button>
     </div>`;
   ['to','subject','body','testto'].forEach(id => $('#'+id).oninput = () => editing = true);
+  const paint = () => { $('#preview').innerHTML = esc($('#body').value)
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\n/g, '<br>'); };
+  $('#body').addEventListener('input', paint); paint();
   $('#save').onclick = async () => {
     const r = await fetch('/api/drafts/' + d.id, {method:'PUT', body: JSON.stringify(fields())});
     say(r.ok ? 'Saved' : 'Save failed', r.ok ? 'ok' : 'err'); editing = false; refresh();

@@ -1,5 +1,7 @@
 # Run on a free Google Cloud e2-micro behind Cloudflare Tunnel, not serverless
 
+> **Superseded by [0002](0002-azure-for-students-vm.md)** (2026-11-21): GCP billing rejected the card.
+
 The app must be always-on at zero cost, poll IMAP every minute or two, and run a per-minute send scheduler. We run one Docker container (Next.js + SQLite) on a Google Cloud Always Free e2-micro (us-central1), exposed only through Cloudflare Tunnel with Cloudflare Access email-code login restricted to the owner. The image is built by GitHub Actions and pulled by the VM on push (the 1 GB VM never builds), and SQLite is backed up nightly to Google Drive.
 
 ## Considered options

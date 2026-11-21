@@ -5,7 +5,7 @@ Agreed 2026-11-20. Replaces the makeshift outbox in `outreach/app/` (stdlib Pyth
 ## Stack and hosting
 - One **Next.js** app (UI, API routes and the in-process scheduler) + **SQLite** for sending state.
 - Mail over **SMTP (send) + IMAP (read)** with app passwords via nodemailer + imapflow — one code path for every provider.
-- Free LLM via OpenAI-compatible endpoints (NVIDIA build / Groq first, OpenRouter free models as fallback). Avoid free tiers that train on prompts (Gemini free, Mistral Experiment).
+- Free LLM via OpenAI-compatible endpoints: Experiential Labs `:free` models first, then Gemini free tier (may train on prompts), then Groq. NVIDIA build isn't available in Pakistan.
 - Google Sheets API with a service account the Lead Engine sheet is shared with.
 - Hosting: see `docs/adr/0001-free-gcp-vm-behind-cloudflare-tunnel.md`.
 

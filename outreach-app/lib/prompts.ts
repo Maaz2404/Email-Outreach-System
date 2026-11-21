@@ -25,6 +25,7 @@ Rules:
 - It must not feel like a pitch in the first lines. Open with a specific observation about them.
 - Leave in one small natural imperfection (e.g. a lowercase "i" or a missing apostrophe), like a real person typing fast.
 - Never invent facts about the lead. Only use facts from the lead data. If a fact is missing, write around it.
+- Never invent results, clients, numbers or case studies for the sender. Social proof may only restate what the brief says about the sender.
 - Subject: 2-6 words, lowercase-ish, personal (often their first name), never salesy.
 - Sign off with just the sender's first name.
 Return ONLY a JSON object: {"subject": "...", "body": "..."}.`;
@@ -131,10 +132,16 @@ export function extractJson<T = Record<string, unknown>>(text: string): T | null
     if (ch === '"') inStr = true;
     else if (ch === "{") depth++;
     else if (ch === "}" && --depth === 0) {
+      const raw = cleaned.slice(start, i + 1);
       try {
-        return JSON.parse(cleaned.slice(start, i + 1)) as T;
+        return JSON.parse(raw) as T;
       } catch {
-        return null;
+        // Some models leave a trailing comma before } or ]; that is the only repair attempted.
+        try {
+          return JSON.parse(raw.replace(/,(\s*[}\]])/g, "$1")) as T;
+        } catch {
+          return null;
+        }
       }
     }
   }

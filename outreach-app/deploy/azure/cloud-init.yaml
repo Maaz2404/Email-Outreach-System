@@ -1,0 +1,42 @@
+#cloud-config
+# First boot of the Azure VM: swap, Node 24, a service user, the systemd unit and the nightly backup.
+# The app itself is uploaded and built by deploy.sh.
+package_update: true
+packages: [curl, ca-certificates, tar]
+
+write_files:
+  - path: /etc/systemd/system/outreach.service
+    content: |
+      [Unit]
+      Description=Outreach app
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      User=outreach
+      WorkingDirectory=/opt/outreach/run
+      EnvironmentFile=/etc/outreach/env
+      Environment=NODE_ENV=production PORT=3000 HOSTNAME=127.0.0.1 NEXT_TELEMETRY_DISABLED=1
+      ExecStart=/usr/bin/node server.js
+      Restart=always
+      RestartSec=5
+      MemoryMax=700M
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/cron.d/outreach-backup
+    content: |
+      0 3 * * * outreach cd /opt/outreach/run && set -a && . /etc/outreach/env && node scripts/backup.mjs >> /var/lib/outreach/backup.log 2>&1
+
+runcmd:
+  - fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  - echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  - curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  - apt-get install -y nodejs
+  - useradd --system --create-home --shell /usr/sbin/nologin outreach
+  - mkdir -p /opt/outreach /var/lib/outreach /etc/outreach
+  - chown -R outreach:outreach /opt/outreach /var/lib/outreach
+  - chown root:outreach /etc/outreach && chmod 750 /etc/outreach
+  - systemctl daemon-reload
+  - systemctl enable outreach
+  - touch /var/lib/cloud/outreach-ready

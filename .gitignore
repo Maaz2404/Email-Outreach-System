@@ -1,0 +1,6 @@
+
+# Google service-account keys (contain a private key)
+ornate-grin-*.json
+.env
+.env.*
+!.env.example

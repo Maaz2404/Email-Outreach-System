@@ -11,6 +11,7 @@ Flow: Drafts --(Confirm)--> Queue --(Schedule: start time + hours)--> sent autom
 """
 import json
 import os
+import re
 import sys
 import threading
 import urllib.error
@@ -66,11 +67,40 @@ def seed():
     ])
 
 
+_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
+
+
+def render_parts(body):
+    """Draft bodies may contain [label](https://url). Returns (plain_text, html).
+
+    Plain part: "label (url)". HTML part: paragraphs with a real <a href>. A body with no
+    links still gets both parts, so every email is a normal multipart/alternative message.
+    """
+    plain = _LINK.sub(lambda m: f"{m.group(1)} ({m.group(2)})", body)
+
+    def esc(s):
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def para(p):
+        out, last = [], 0
+        for m in _LINK.finditer(p):
+            out.append(esc(p[last:m.start()]))
+            out.append(f'<a href="{esc(m.group(2)).replace(chr(34), "%22")}">{esc(m.group(1))}</a>')
+            last = m.end()
+        out.append(esc(p[last:]))
+        return "<p style=\"margin:0 0 1em 0\">" + "".join(out).replace("\n", "<br>") + "</p>"
+
+    html = "".join(para(p) for p in body.strip().split("\n\n"))
+    return plain, html
+
+
 def mail_send(to, subject, body):
     token = os.environ.get("HOSTINGER_MAIL_TOKEN")
     if not token:
         raise RuntimeError("HOSTINGER_MAIL_TOKEN is not set on the server.")
-    payload = json.dumps({"to": [to], "subject": subject, "text": body, "displayName": DISPLAY_NAME}).encode()
+    plain, html = render_parts(body)
+    payload = json.dumps({"to": [to], "subject": subject, "text": plain, "html": html,
+                          "displayName": DISPLAY_NAME}).encode()
     req = urllib.request.Request(SEND_URL, data=payload, method="POST", headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json",
         "Accept": "application/json", "User-Agent": "draft-outbox/1.0"})
