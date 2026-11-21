@@ -60,9 +60,10 @@ Why Azure: Google Cloud and Oracle need a card, and the free PaaS tiers (Render,
    - It uploads the source plus `.env.local` (paths rewritten for the server) and the service-account key.
    - It builds on the VM, swaps in the new version and restarts it.
    - The SQLite data in `/var/lib/outreach` is never touched.
-5. **Use it.** Run `bash outreach-app/deploy/azure/open.sh`, which opens http://localhost:3100 through an SSH tunnel.
-   - The app listens only on the VM's localhost, so no domain, login page or firewall rule is needed.
-   - `open.sh logs` follows the logs.
+5. **Public address (one-time).** `bash outreach-app/deploy/azure/public.sh` gives the VM a free Azure DNS name (`https://outreach-<random>.<region>.cloudapp.azure.com`).
+   - Caddy terminates HTTPS (Let's Encrypt) and asks for a browser login (bcrypt basic auth) before anything reaches the app, which still listens only on the VM's localhost.
+   - The URL and login are saved to `deploy/azure/.login` (git-ignored). Re-run with `NEW_PASSWORD=1` to rotate the password.
+6. **Use it.** Open that URL on any device. The SSH tunnel (`open.cmd` / `open.sh`, http://localhost:3100) still works as a fallback; `open.sh logs` follows the logs.
 
 **Once the VM is live, it owns sending.** Run any local copy with `DISABLE_SCHEDULER=1` so two schedulers never use the same mailboxes.
 
