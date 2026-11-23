@@ -26,6 +26,8 @@ export function briefOf(c: CampaignRow): DraftingBrief {
     offer: c.offer,
     cta: c.cta,
     example_email: c.example_email,
+    subject_guide: c.subject_guide,
+    example_subject: c.example_subject,
     model_emails: JSON.parse(c.model_emails || "[]"),
   };
 }
@@ -41,12 +43,19 @@ export function listCampaigns() {
   );
 }
 
-export function createCampaign(name: string): number {
+export function createCampaign(name: string, copyFrom?: number): number {
   if (!name.trim()) throw new Error("Name is required");
-  return run("INSERT INTO campaigns (name) VALUES (?)", name.trim()).lastInsertRowid;
+  if (copyFrom === undefined) return run("INSERT INTO campaigns (name) VALUES (?)", name.trim()).lastInsertRowid;
+  // Copies the Drafting brief only: Mailboxes, period, status and emails stay with the original.
+  const src = getCampaign(copyFrom);
+  return run(
+    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails,
+  ).lastInsertRowid;
 }
 
-const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email"] as const;
+const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject"] as const;
 
 export function updateCampaign(id: number, patch: Record<string, unknown>): void {
   getCampaign(id);

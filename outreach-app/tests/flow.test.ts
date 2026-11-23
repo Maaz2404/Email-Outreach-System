@@ -16,7 +16,7 @@ delete process.env.SHEET_ID;
 
 const { all, get, run } = await import("../lib/db.ts");
 const { createMailbox } = await import("../lib/mailboxes.ts");
-const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup } = await import("../lib/campaigns.ts");
+const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup, updateCampaign, getCampaign, campaignMailboxIds } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
 const { processInbound } = await import("../lib/replies.ts");
 const { isSuppressed } = await import("../lib/suppression.ts");
@@ -63,6 +63,15 @@ test("full send → follow-up → reply / OOO / bounce flow", async () => {
   // a Mailbox can't join a second active campaign
   const other = createCampaign("Other");
   assert.throws(() => setCampaignMailboxes(other, [mb1]), /already used/);
+
+  // copy: the Drafting brief (incl. subjects) goes to the new Campaign; Mailboxes and status don't
+  updateCampaign(cid, { method: "example", example_email: "Hi Sam", example_subject: "quick one Sam", subject_guide: "hey {first name}", model_emails: ["m1"] });
+  const copy = getCampaign(createCampaign("Flow copy", cid));
+  assert.deepEqual(
+    [copy.name, copy.method, copy.example_email, copy.example_subject, copy.subject_guide, copy.model_emails, copy.status],
+    ["Flow copy", "example", "Hi Sam", "quick one Sam", "hey {first name}", '["m1"]', "setup"],
+  );
+  assert.deepEqual(campaignMailboxIds(copy.id), []);
 
   const ids = ["a@lead.test", "b@lead.test", "c@lead.test", "reject@lead.test"].map((to, i) => seedEmail(cid, to, `lead.test|${i}`));
   assert.equal(confirm(cid, "all"), 4);

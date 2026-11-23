@@ -10,13 +10,14 @@ interface Row { id: number; name: string; status: string; method: string; drafts
 export default function CampaignsPage() {
   const { data, error } = useData<{ campaigns: Row[] }>("/api/campaigns");
   const [name, setName] = useState("");
+  const [copyFrom, setCopyFrom] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const router = useRouter();
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
     try {
-      const { id } = await api<{ id: number }>("/api/campaigns", { body: { name } });
+      const { id } = await api<{ id: number }>("/api/campaigns", { body: { name, copyFrom: copyFrom || null } });
       router.push(`/campaigns/${id}`);
     } catch (e) {
       setErr((e as Error).message);
@@ -29,6 +30,10 @@ export default function CampaignsPage() {
       <ErrorBar error={error || err} />
       <form className="panel row" onSubmit={create}>
         <input placeholder="New campaign name, e.g. Gulf B2B UK — Nov" value={name} onChange={(e) => setName(e.target.value)} className="grow" />
+        <select value={copyFrom} onChange={(e) => setCopyFrom(e.target.value)} aria-label="Copy settings from">
+          <option value="">Blank brief</option>
+          {data?.campaigns.map((c) => <option key={c.id} value={c.id}>Copy settings from: {c.name}</option>)}
+        </select>
         <button className="primary" disabled={!name.trim()}>Create</button>
       </form>
       <table>

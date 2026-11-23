@@ -146,7 +146,7 @@ test("extractJson survives code fences, prose and braces inside strings", () => 
 
 test("draft prompt omits Not found fields and carries model emails", () => {
   const msgs = buildDraftMessages(
-    { method: "four_step", personalisation: "", who_am_i: "I build bots", offer: "free until it works", cta: "reply yes", example_email: "", model_emails: ["Hi X, ..."] },
+    { method: "four_step", personalisation: "", who_am_i: "I build bots", offer: "free until it works", cta: "reply yes", example_email: "", subject_guide: "", example_subject: "", model_emails: ["Hi X, ..."] },
     { Organization: "Acme", Contact: "Jo", "Company info": "Not found", "Personalisation notes": "launched in Dubai (site, 2026-10)" },
     "Maaz",
   );
@@ -154,4 +154,13 @@ test("draft prompt omits Not found fields and carries model emails", () => {
   assert.ok(user.includes("launched in Dubai"));
   assert.ok(!user.includes("Company info"));
   assert.ok(user.includes("model 1"));
+  assert.ok(!user.includes("Subject:"), "no subject block when none is set");
+});
+
+test("draft prompt carries the subject for both methods", () => {
+  const base = { personalisation: "", who_am_i: "", offer: "", cta: "", example_email: "Hi Sam, ...", subject_guide: "", example_subject: "", model_emails: [] };
+  const four = buildDraftMessages({ ...base, method: "four_step", subject_guide: "quick one {first name}" }, { Contact: "Jo" }, "Maaz")[1].content;
+  assert.ok(four.includes("Subject: quick one {first name}"));
+  const ex = buildDraftMessages({ ...base, method: "example", example_subject: "quick one Sam" }, { Contact: "Jo" }, "Maaz")[1].content;
+  assert.ok(ex.includes("Subject: quick one Sam\n\nHi Sam"));
 });

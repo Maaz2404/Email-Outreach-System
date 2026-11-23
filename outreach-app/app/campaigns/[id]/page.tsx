@@ -5,7 +5,7 @@ import { Badge, ErrorBar, Modal } from "@/components/ui";
 
 interface Campaign {
   id: number; name: string; method: "four_step" | "example"; personalisation: string; who_am_i: string; offer: string; cta: string;
-  example_email: string; model_emails: string[]; status: string; period_start: string | null; period_end: string | null;
+  example_email: string; subject_guide: string; example_subject: string; model_emails: string[]; status: string; period_start: string | null; period_end: string | null;
 }
 interface Email {
   id: number; kind: "first" | "followup"; parent_email_id: number | null; lead_org: string; lead_name: string; to_addr: string;
@@ -56,6 +56,10 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
         <div className="row">
           {c.status === "running" && <button onClick={() => act(() => api(`${url}/state`, { body: { action: "pause" } }))}>Pause</button>}
           {c.status === "paused" && <button onClick={() => act(() => api(`${url}/state`, { body: { action: "resume" } }))}>Resume</button>}
+          <button onClick={() => {
+            const name = prompt("Name for the new campaign (copies this Drafting brief; Mailboxes and emails aren't copied):", `${c.name} (copy)`);
+            if (name?.trim()) act(async () => { const { id } = await api<{ id: number }>("/api/campaigns", { body: { name, copyFrom: c.id } }); location.href = `/campaigns/${id}`; });
+          }}>Copy to new campaign</button>
           {c.status !== "archived" && (
             <button className="danger" onClick={() => confirm("Archive this campaign? Unsent emails are cancelled and its Mailboxes are freed.") && act(() => api(`${url}/state`, { body: { action: "archive" } }))}>Archive</button>
           )}
@@ -125,8 +129,8 @@ function BriefEditor({ campaign, onSaved, onError }: { campaign: Campaign; onSav
 
   async function save() {
     try {
-      const { name, method, personalisation, who_am_i, offer, cta, example_email, model_emails } = b;
-      onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, { method: "PATCH", body: { name, method, personalisation, who_am_i, offer, cta, example_email, model_emails } }));
+      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails } = b;
+      onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, { method: "PATCH", body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails } }));
       setSaved(true);
     } catch (e) {
       onError((e as Error).message);
@@ -145,6 +149,8 @@ function BriefEditor({ campaign, onSaved, onError }: { campaign: Campaign; onSav
       </div>
       {b.method === "four_step" ? (
         <>
+          <label>Subject (optional: an exact subject, or guidance; blank = the LLM picks a short personal one)</label>
+          <input value={b.subject_guide} onChange={(e) => set({ subject_guide: e.target.value })} placeholder='e.g. "quick one {first name}" or "their company name + a question"' style={{ width: "100%" }} />
           <label>1. Personalisation (guidance; the LLM gets the most freedom here and uses the Lead’s sheet data)</label>
           <textarea value={b.personalisation} onChange={(e) => set({ personalisation: e.target.value })} placeholder="e.g. open with their latest launch or post; Salam for Gulf leads" />
           <label>2. Who am I?</label>
@@ -156,6 +162,8 @@ function BriefEditor({ campaign, onSaved, onError }: { campaign: Campaign; onSav
         </>
       ) : (
         <>
+          <label>Example subject (optional: the LLM writes subjects in this style, or keeps it as is if nothing in it is lead-specific)</label>
+          <input value={b.example_subject} onChange={(e) => set({ example_subject: e.target.value })} placeholder="e.g. quick one Sarah" style={{ width: "100%" }} />
           <label>Example email (the LLM imitates its structure, tone and offer)</label>
           <textarea value={b.example_email} onChange={(e) => set({ example_email: e.target.value })} style={{ minHeight: 200 }} />
         </>

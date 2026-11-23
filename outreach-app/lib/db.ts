@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
   personalisation TEXT NOT NULL DEFAULT '', who_am_i TEXT NOT NULL DEFAULT '',
   offer TEXT NOT NULL DEFAULT '', cta TEXT NOT NULL DEFAULT '',
   example_email TEXT NOT NULL DEFAULT '',
+  subject_guide TEXT NOT NULL DEFAULT '',     -- 4-step subject line (guidance or exact)
+  example_subject TEXT NOT NULL DEFAULT '',   -- subject of the Example email
   model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
   status TEXT NOT NULL DEFAULT 'setup',       -- setup | running | paused | archived
   period_start TEXT, period_end TEXT,
@@ -127,6 +129,8 @@ function migrate(d: DatabaseSync): void {
   add("mailboxes", "followup_share", "INTEGER NOT NULL DEFAULT 15");
   add("emails", "prepared", "INTEGER NOT NULL DEFAULT 0");
   add("emails", "deferrals", "INTEGER NOT NULL DEFAULT 0");
+  add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
   // ADR 0003: per-Campaign follow-up settings were replaced by the Follow-up module.
   for (const col of ["followup_brief", "followup_wait_days", "followup_max", "auto_followups"])
     if (cols("campaigns").has(col)) d.exec(`ALTER TABLE campaigns DROP COLUMN ${col}`);
@@ -175,6 +179,7 @@ export interface CampaignRow {
   id: number; name: string; method: "four_step" | "example";
   personalisation: string; who_am_i: string; offer: string; cta: string;
   example_email: string; model_emails: string;
+  subject_guide: string; example_subject: string;
   status: "setup" | "running" | "paused" | "archived";
   period_start: string | null; period_end: string | null; created_at: string;
 }

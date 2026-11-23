@@ -10,6 +10,8 @@ export interface DraftingBrief {
   offer: string;
   cta: string;
   example_email: string;
+  subject_guide: string;
+  example_subject: string;
   model_emails: string[];
 }
 
@@ -26,7 +28,7 @@ Rules:
 - Leave in one small natural imperfection (e.g. a lowercase "i" or a missing apostrophe), like a real person typing fast.
 - Never invent facts about the lead. Only use facts from the lead data. If a fact is missing, write around it.
 - Never invent results, clients, numbers or case studies for the sender. Social proof may only restate what the brief says about the sender.
-- Subject: 2-6 words, lowercase-ish, personal (often their first name), never salesy.
+- Subject: unless the instructions give a subject, 2-6 words, lowercase-ish, personal (often their first name), never salesy.
 - Sign off with just the sender's first name.
 Return ONLY a JSON object: {"subject": "...", "body": "..."}.`;
 
@@ -46,6 +48,11 @@ function modelEmailsBlock(models: string[]): string {
   );
 }
 
+function subjectLine(guide: string): string {
+  return `Subject: ${guide.trim()}
+If that is a finished subject line, use it exactly, only filling in lead details it asks for (e.g. their first name or company). If it is guidance, write a subject that follows it.`;
+}
+
 export function buildDraftMessages(brief: DraftingBrief, fields: Record<string, string>, senderFirstName: string): ChatMessage[] {
   let instructions: string;
   if (brief.method === "four_step") {
@@ -54,11 +61,15 @@ export function buildDraftMessages(brief: DraftingBrief, fields: Record<string, 
 2. Who am I (who I am + one specific result): ${brief.who_am_i}
 3. Offer (an observation about their business + a low-risk offer): ${brief.offer}
 4. CTA (one specific, easy ask): ${brief.cta}`;
+    if (brief.subject_guide.trim()) instructions += `\n\n${subjectLine(brief.subject_guide)}`;
   } else {
     instructions = `Here is an example email. Write a new email for this lead with the same structure, tone, length and offer, personalised with the lead data. Do not copy its personalised lines.
 --- example ---
-${brief.example_email}
+${brief.example_subject.trim() ? `Subject: ${brief.example_subject.trim()}\n\n` : ""}${brief.example_email}
 --- end example ---`;
+    if (brief.example_subject.trim())
+      instructions += `
+Write a subject in the same style as the example's subject (same length and tone; keep it word for word if it has nothing lead-specific in it).`;
   }
   return [
     { role: "system", content: STYLE_RULES },
