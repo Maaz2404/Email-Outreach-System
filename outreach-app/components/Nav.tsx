@@ -6,6 +6,7 @@ import { useData } from "./api";
 const LINKS = [
   ["/", "Leads"],
   ["/campaigns", "Campaigns"],
+  ["/followups", "Follow-ups"],
   ["/replies", "Replies"],
   ["/stats", "Stats"],
   ["/mailboxes", "Mailboxes"],

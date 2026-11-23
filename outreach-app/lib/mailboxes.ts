@@ -2,13 +2,16 @@ import { all, get, run, type MailboxRow } from "./db.ts";
 import { encrypt } from "./crypto.ts";
 import { isValidEmail, normalizeEmail } from "./leadIdentity.ts";
 import { testMailbox } from "./mail.ts";
+import { dayUsage } from "./dailyLimit.ts";
 
 export const PRESETS = {
   hostinger: { smtp_host: "smtp.hostinger.com", smtp_port: 465, smtp_secure: 1, imap_host: "imap.hostinger.com", imap_port: 993, save_to_sent: 1 },
   gmail: { smtp_host: "smtp.gmail.com", smtp_port: 465, smtp_secure: 1, imap_host: "imap.gmail.com", imap_port: 993, save_to_sent: 0 },
 } as const;
 
-export type PublicMailbox = Omit<MailboxRow, "password_enc"> & { campaign_id: number | null; campaign_name: string | null };
+export type PublicMailbox = Omit<MailboxRow, "password_enc"> & {
+  campaign_id: number | null; campaign_name: string | null; sent_today: number; followups_sent_today: number;
+};
 
 export function listMailboxes(): PublicMailbox[] {
   return all<PublicMailbox & { password_enc?: string }>(
@@ -18,7 +21,10 @@ export function listMailboxes(): PublicMailbox[] {
        SELECT cm.campaign_id FROM campaign_mailboxes cm JOIN campaigns c2 ON c2.id = cm.campaign_id
        WHERE cm.mailbox_id = m.id AND c2.status != 'archived' LIMIT 1)
      ORDER BY m.id`,
-  ).map(({ password_enc: _, ...rest }) => rest);
+  ).map(({ password_enc: _, ...rest }) => {
+    const u = dayUsage(rest.id, new Date());
+    return { ...rest, sent_today: u.total, followups_sent_today: u.followups };
+  });
 }
 
 export function getMailbox(id: number): MailboxRow | undefined {
@@ -37,6 +43,17 @@ export interface MailboxInput {
   username?: string;
   password?: string;
   save_to_sent?: boolean | number;
+  daily_limit?: number;
+  followup_share?: number;
+}
+
+/** Daily limit 1-500; the Follow-up share can't exceed it. */
+function limits(i: MailboxInput, current = { daily_limit: 30, followup_share: 15 }): { daily_limit: number; followup_share: number } {
+  const daily_limit = Number(i.daily_limit ?? current.daily_limit);
+  const followup_share = Number(i.followup_share ?? current.followup_share);
+  if (!Number.isInteger(daily_limit) || daily_limit < 1 || daily_limit > 500) throw new Error("Daily limit must be a whole number from 1 to 500");
+  if (!Number.isInteger(followup_share) || followup_share < 0 || followup_share > daily_limit) throw new Error("Follow-up share must be from 0 up to the Daily limit");
+  return { daily_limit, followup_share };
 }
 
 export function createMailbox(i: MailboxInput): number {
@@ -44,11 +61,13 @@ export function createMailbox(i: MailboxInput): number {
   if (!isValidEmail(email)) throw new Error("Invalid email address");
   if (!i.password) throw new Error("Password (app password) is required");
   for (const f of ["smtp_host", "imap_host"] as const) if (!i[f]) throw new Error(`${f} is required`);
+  const l = limits(i);
   return run(
-    `INSERT INTO mailboxes (label, email, display_name, smtp_host, smtp_port, smtp_secure, imap_host, imap_port, username, password_enc, save_to_sent)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO mailboxes (label, email, display_name, smtp_host, smtp_port, smtp_secure, imap_host, imap_port, username, password_enc, save_to_sent, daily_limit, followup_share)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     i.label || email, email, i.display_name || "Maaz Ahmad", i.smtp_host!, Number(i.smtp_port ?? 465), i.smtp_secure === false || i.smtp_secure === 0 ? 0 : 1,
     i.imap_host!, Number(i.imap_port ?? 993), i.username || email, encrypt(i.password), i.save_to_sent ? 1 : 0,
+    l.daily_limit, l.followup_share,
   ).lastInsertRowid;
 }
 
@@ -66,10 +85,11 @@ export function updateMailbox(id: number, i: MailboxInput): void {
     username: i.username ?? mb.username,
     password_enc: i.password ? encrypt(i.password) : mb.password_enc,
     save_to_sent: i.save_to_sent === undefined ? mb.save_to_sent : i.save_to_sent ? 1 : 0,
+    ...limits(i, mb),
   };
   run(
-    `UPDATE mailboxes SET label=?, display_name=?, smtp_host=?, smtp_port=?, smtp_secure=?, imap_host=?, imap_port=?, username=?, password_enc=?, save_to_sent=? WHERE id=?`,
-    next.label, next.display_name, next.smtp_host, next.smtp_port, next.smtp_secure, next.imap_host, next.imap_port, next.username, next.password_enc, next.save_to_sent, id,
+    `UPDATE mailboxes SET label=?, display_name=?, smtp_host=?, smtp_port=?, smtp_secure=?, imap_host=?, imap_port=?, username=?, password_enc=?, save_to_sent=?, daily_limit=?, followup_share=? WHERE id=?`,
+    next.label, next.display_name, next.smtp_host, next.smtp_port, next.smtp_secure, next.imap_host, next.imap_port, next.username, next.password_enc, next.save_to_sent, next.daily_limit, next.followup_share, id,
   );
 }
 

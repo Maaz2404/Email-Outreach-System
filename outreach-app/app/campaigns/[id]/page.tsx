@@ -10,7 +10,7 @@ interface Campaign {
 interface Email {
   id: number; kind: "first" | "followup"; parent_email_id: number | null; lead_org: string; lead_name: string; to_addr: string;
   subject: string; body: string; status: string; scheduled_at: string | null; sent_at: string | null; last_error: string | null;
-  mailbox_id: number | null; mailbox_email: string | null; replied: number; attempts: number;
+  mailbox_id: number | null; mailbox_email: string | null; replied: number; attempts: number; deferrals: number;
 }
 interface Detail { campaign: Campaign; mailboxIds: number[]; emails: Email[] }
 interface Mailbox { id: number; email: string; label: string; status: string; last_error: string | null; campaign_id: number | null; campaign_name: string | null }
@@ -102,7 +102,7 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
                   <td className="small-text">{e.to_addr}</td>
                   <td className="small-text">{e.subject}</td>
                   <td className="small-text">{e.mailbox_email}</td>
-                  <td className="small-text">{fmtDate(e.scheduled_at)}{e.attempts > 0 && <div className="muted">retry {e.attempts}: {e.last_error}</div>}</td>
+                  <td className="small-text">{fmtDate(e.scheduled_at)}{e.deferrals > 0 && <div className="muted">moved by the daily limit ×{e.deferrals}</div>}{e.attempts > 0 && <div className="muted">retry {e.attempts}: {e.last_error}</div>}</td>
                   <td><Badge value={e.status} /></td>
                   <td>{e.kind === "first" && e.status !== "sending" && <button className="small" onClick={() => act(() => api(`/api/emails/${e.id}/unconfirm`, { body: {} }))}>Back to drafts</button>}</td>
                 </tr>
@@ -236,12 +236,12 @@ function Scheduler({ campaignUrl, count, act, setErr }: { campaignUrl: string; c
   const now = useMemo(() => new Date(), []);
   const [start, setStart] = useState(toLocalInput(new Date(now.getTime() + 5 * 60_000)));
   const [end, setEnd] = useState(toLocalInput(new Date(now.getTime() + 4 * 3600_000)));
-  const [warnings, setWarnings] = useState<{ email: string; perDay: number }[] | null>(null);
+  const [warnings, setWarnings] = useState<{ email: string; perDay: number; limit: number }[] | null>(null);
 
   async function go(force: boolean) {
     const body = { start: new Date(start).toISOString(), end: new Date(end).toISOString(), force };
     try {
-      const r = await api<{ applied: boolean; warnings: { email: string; perDay: number }[] }>(`${campaignUrl}/schedule`, { body });
+      const r = await api<{ applied: boolean; warnings: { email: string; perDay: number; limit: number }[] }>(`${campaignUrl}/schedule`, { body });
       if (!r.applied) return setWarnings(r.warnings);
       setWarnings(null);
       await act(async () => {});
@@ -260,7 +260,7 @@ function Scheduler({ campaignUrl, count, act, setErr }: { campaignUrl: string; c
       <span className="muted small-text">Re-scheduling reshuffles every unsent email in this campaign.</span>
       {warnings && (
         <Modal title="High daily volume" onClose={() => setWarnings(null)}>
-          {warnings.map((w) => <p key={w.email}><strong>{w.email}</strong> would send about <strong>{w.perDay}/day</strong>. Cold email above ~50/day per Mailbox risks its reputation (and Hostinger may block it).</p>)}
+          {warnings.map((w) => <p key={w.email}><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>, above its Daily limit of {w.limit}. The excess moves to the following days, so the campaign will finish after the period end.</p>)}
           <div className="row"><button className="primary" onClick={() => go(true)}>Schedule anyway</button><button onClick={() => setWarnings(null)}>Change the period</button></div>
         </Modal>
       )}
@@ -303,7 +303,7 @@ function SentList({ emails, all, act }: { emails: Email[]; all: Email[]; act: (f
       {emails.length === 0 && <p className="muted">Nothing sent yet.</p>}
       {fu && (
         <Modal title={`Follow-up to ${fu.lead_name || fu.to_addr}`} onClose={() => setFu(null)} wide>
-          <p className="muted small-text">Sent right away from {fu.mailbox_email}, in the same thread. Ticks followup_sent on the sheet.</p>
+          <p className="muted small-text">Sent as soon as the Daily limit allows from {fu.mailbox_email}, in the same thread. Ticks followup_sent on the sheet. A Lead gets only one Follow-up.</p>
           <details><summary className="small-text">Previous email</summary><div className="email-body">{fu.body}</div></details>
           <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} style={{ minHeight: 160, marginTop: 10 }} placeholder="Type the follow-up…" />
           <div className="row" style={{ marginTop: 8 }}>

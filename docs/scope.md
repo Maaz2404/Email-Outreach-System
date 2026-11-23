@@ -29,15 +29,25 @@ Agreed 2026-11-20. Replaces the makeshift outbox in `outreach/app/` (stdlib Pyth
    - Either method takes optional **Model emails** (past emails that performed well).
 2. Select Leads in the table → **Draft** (button or right-click). Auto-rejected, with a reason list: no valid address in F (blank / `Not found`), `email_sent` already TRUE, on the Suppression list, already in a Campaign.
 3. Review / edit / regenerate each Draft; **Confirm** one or all.
-4. Set a send **period** (start + end). Leads are split **equally** across the Campaign's Mailboxes; each Mailbox's share is sent at **random intervals** inside the period. No timezone or working-hours logic. Warn (don't block) above ~50/day per Mailbox.
+4. Set a send **period** (start + end). Leads are split **equally** across the Campaign's Mailboxes; each Mailbox's share is sent at **random intervals** inside the period. No timezone or working-hours logic. Warns when a Mailbox would average more than its Daily limit; the sender then moves the excess to the next days, so a Campaign can finish after its period end.
 5. On send: tick `email_sent`.
 - Retries: only for connection / temporary (4xx) failures — 2 retries (5 min, 30 min), then `failed`. Bounces and permanent (5xx) errors are never retried.
 - A Mailbox that starts failing pauses only its own emails and shows a warning with a "reassign to other Mailboxes" action; nothing is moved silently.
 - Several Campaigns may run at once (they cannot share a Mailbox).
 
-## Follow-ups
-- UI: a manual **Follow-up** action on each sent email — type the text, sent from the same Mailbox in the same thread; ticks `followup_sent`.
-- Code (not exposed in the UI yet): automatic follow-ups — follow-up brief, wait days, 0–2 follow-ups, LLM-drafted, batch-confirmed, cancelled by any Reply.
+## Daily limit
+- Per Mailbox, per Pakistan-time day: **Daily limit** (default 30, first emails + Follow-ups from every Campaign) and **Follow-up share** (default 15). Both editable on the Mailboxes page.
+- Follow-ups never exceed the share. First emails get the rest, minus slots held by confirmed Follow-ups still due today.
+- Anything over (including manual Follow-ups) moves to the next day: first emails anywhere in the day, Follow-ups into the sending window.
+
+## Follow-ups (ADR 0003)
+- A separate **Follow-up module**, not Campaign steps. One Follow-up per Lead, as a reply in the original thread from the original Mailbox; ticks `followup_sent`.
+- **Line-up** (Follow-ups tab), per Mailbox: first emails 3–7 days old, no Reply (out-of-office doesn't count), not bounced, not suppressed, `email_reply` not ticked on the sheet, not removed, no Follow-up yet. Sorted by **Fit** (Hot → Warm → Cold), then oldest; manual up/down moves stick; Reset order. A line marks the next preparation's cut (Follow-up share minus pending and today's sent).
+- **Remove** = never follow up this email (undo from Removed until day 8).
+- **Preparation**: daily at 10:00 PKT, or **Prepare now**. The LLM sees only the editable **Follow-up prompt** and the original email (no sheet fields), beneath fixed no-invention rules. Drafts are reviewed, edited, regenerated, discarded (back to the Line-up) or confirmed (one or all).
+- **Sending**: confirmed Follow-ups are spread at random over the rest of the sending window (default 13:00–22:00 PKT); unsent ones roll to the next day.
+- **Cancelled** when the Lead replies, the address is suppressed, the email is removed, or (prepared ones) the first email turns 8 days old. Pausing or archiving a Campaign doesn't stop its Follow-ups.
+- **Manual Follow-up** on a sent email still exists; it counts as the Lead's one Follow-up and against the Daily limit.
 
 ## Replies
 - IMAP polled every 1–2 min per Mailbox.
@@ -63,10 +73,10 @@ Per Lead (not per email): sent, bounced, replied, positive reply — broken down
 - No backfill from `sent_log.json`: the sheet's `email_sent` checkboxes are the record.
 
 ## Out of scope (v1)
-Open/click tracking (unreliable under Apple MPP / Gmail proxy, hurts deliverability) · email warmup · lead finding (stays in the Claude lead skills) · LinkedIn automation (no API; manual checkboxes only) · reply notifications · LLM-suggested replies · automatic follow-ups in the UI · timezone / working-hours sending.
+Open/click tracking (unreliable under Apple MPP / Gmail proxy, hurts deliverability) · email warmup · lead finding (stays in the Claude lead skills) · LinkedIn automation (no API; manual checkboxes only) · reply notifications · LLM-suggested replies · timezone / working-hours sending for first emails · more than one Follow-up per Lead.
 
 ## Possible later
-Expose automatic follow-ups · Telegram reply alert · slow daily-volume ramp for new Mailboxes · stats on which Model emails perform best · Hostinger `message.received` webhook instead of polling.
+Auto-send Follow-ups without review · per-Lead-list Follow-up prompts · Telegram reply alert · slow daily-volume ramp for new Mailboxes · stats on which Model emails perform best · Hostinger `message.received` webhook instead of polling.
 
 ## Not possible / not advisable
 - LinkedIn sending or reading via API (no official API for individuals).

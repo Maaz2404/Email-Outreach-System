@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   username TEXT NOT NULL,
   password_enc TEXT NOT NULL,
   save_to_sent INTEGER NOT NULL DEFAULT 0,
+  daily_limit INTEGER NOT NULL DEFAULT 30,    -- Daily limit (GLOSSARY.md)
+  followup_share INTEGER NOT NULL DEFAULT 15, -- Follow-up share of the Daily limit
   status TEXT NOT NULL DEFAULT 'ok',          -- ok | error
   last_error TEXT,
   imap_uidvalidity TEXT, imap_last_uid INTEGER, imap_last_poll TEXT,
@@ -27,10 +29,6 @@ CREATE TABLE IF NOT EXISTS campaigns (
   offer TEXT NOT NULL DEFAULT '', cta TEXT NOT NULL DEFAULT '',
   example_email TEXT NOT NULL DEFAULT '',
   model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
-  followup_brief TEXT NOT NULL DEFAULT '',
-  followup_wait_days INTEGER NOT NULL DEFAULT 3,
-  followup_max INTEGER NOT NULL DEFAULT 0,
-  auto_followups INTEGER NOT NULL DEFAULT 0,  -- hidden: no UI yet
   status TEXT NOT NULL DEFAULT 'setup',       -- setup | running | paused | archived
   period_start TEXT, period_end TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -55,6 +53,8 @@ CREATE TABLE IF NOT EXISTS emails (
   message_id TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
+  prepared INTEGER NOT NULL DEFAULT 0,        -- 1 = Follow-up prepared by the Follow-up module
+  deferrals INTEGER NOT NULL DEFAULT 0,       -- times pushed to the next day by the Daily limit
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS emails_status ON emails(status, scheduled_at);
@@ -83,6 +83,15 @@ CREATE TABLE IF NOT EXISTS suppression (
   reason TEXT NOT NULL DEFAULT 'manual',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS followup_marks (     -- per first email: Line-up order and removal
+  email_id INTEGER PRIMARY KEY REFERENCES emails(id) ON DELETE CASCADE,
+  rank REAL,                                  -- manual Line-up position; NULL = ordered by Fit
+  removed INTEGER NOT NULL DEFAULT 0          -- 1 = Removed from follow-up
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sheet_writes (
   id INTEGER PRIMARY KEY,
   lead_tab TEXT NOT NULL, lead_key TEXT NOT NULL, lead_row INTEGER,
@@ -105,8 +114,22 @@ export function db(): DatabaseSync {
   const d = new DatabaseSync(path.join(dataDir(), "outreach.db"));
   d.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   d.exec(SCHEMA);
+  migrate(d);
   g.__outreachDb = d;
   return d;
+}
+
+/** Bring databases created by older versions up to SCHEMA (CREATE TABLE IF NOT EXISTS skips them). */
+function migrate(d: DatabaseSync): void {
+  const cols = (t: string) => new Set((d.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+  const add = (t: string, col: string, def: string) => { if (!cols(t).has(col)) d.exec(`ALTER TABLE ${t} ADD COLUMN ${col} ${def}`); };
+  add("mailboxes", "daily_limit", "INTEGER NOT NULL DEFAULT 30");
+  add("mailboxes", "followup_share", "INTEGER NOT NULL DEFAULT 15");
+  add("emails", "prepared", "INTEGER NOT NULL DEFAULT 0");
+  add("emails", "deferrals", "INTEGER NOT NULL DEFAULT 0");
+  // ADR 0003: per-Campaign follow-up settings were replaced by the Follow-up module.
+  for (const col of ["followup_brief", "followup_wait_days", "followup_max", "auto_followups"])
+    if (cols("campaigns").has(col)) d.exec(`ALTER TABLE campaigns DROP COLUMN ${col}`);
 }
 
 type Param = string | number | bigint | null | Uint8Array;
@@ -144,7 +167,7 @@ export interface MailboxRow {
   id: number; label: string; email: string; display_name: string;
   smtp_host: string; smtp_port: number; smtp_secure: number;
   imap_host: string; imap_port: number; username: string; password_enc: string;
-  save_to_sent: number; status: string; last_error: string | null;
+  save_to_sent: number; daily_limit: number; followup_share: number; status: string; last_error: string | null;
   imap_uidvalidity: string | null; imap_last_uid: number | null; imap_last_poll: string | null;
   created_at: string;
 }
@@ -152,7 +175,6 @@ export interface CampaignRow {
   id: number; name: string; method: "four_step" | "example";
   personalisation: string; who_am_i: string; offer: string; cta: string;
   example_email: string; model_emails: string;
-  followup_brief: string; followup_wait_days: number; followup_max: number; auto_followups: number;
   status: "setup" | "running" | "paused" | "archived";
   period_start: string | null; period_end: string | null; created_at: string;
 }
@@ -161,7 +183,7 @@ export interface EmailRow {
   parent_email_id: number | null; lead_tab: string; lead_key: string; lead_row: number | null;
   lead_org: string; lead_name: string; to_addr: string; subject: string; body: string;
   status: string; scheduled_at: string | null; sent_at: string | null; message_id: string | null;
-  attempts: number; last_error: string | null; created_at: string;
+  attempts: number; last_error: string | null; prepared: number; deferrals: number; created_at: string;
 }
 export interface ReplyRow {
   id: number; mailbox_id: number; email_id: number | null; lead_tab: string | null; lead_key: string | null;

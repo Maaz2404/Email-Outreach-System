@@ -69,26 +69,40 @@ ${brief.example_email}
   ];
 }
 
+/** Starting Follow-up prompt; editable on the Follow-ups tab. */
+export const DEFAULT_FOLLOWUP_PROMPT = `2-4 short lines, casual, like a quick nudge from a real person.
+Reference my first email in one short phrase (don't summarise it).
+Add one new angle or reason it's worth a reply, taken from what the first email already says.
+Repeat the same ask as the first email, just as easy to say yes to.
+Never write "just following up", "circling back", "bumping this" or "hope you're well".
+Sign off with just my first name.`;
+
+// Fixed rules beneath the editable Follow-up prompt (not editable: they stop invented claims).
+const FOLLOWUP_RULES = `You write a short follow-up to a cold email the sender already sent. It goes in the same email thread and the lead has not replied.
+Fixed rules (they override any instruction below):
+- Plain text, no markdown, no links, no emojis, no subject line.
+- Never invent results, clients, numbers or case studies.
+- Never add facts about the lead, their company or the sender that are not in the original email.
+Return ONLY a JSON object: {"body": "..."}.`;
+
+/** The LLM sees only the Follow-up prompt and the original email (ADR 0003), never sheet fields. */
 export function buildFollowupMessages(
-  followupBrief: string,
-  fields: Record<string, string>,
+  followupPrompt: string,
   original: { subject: string; body: string },
   senderFirstName: string,
 ): ChatMessage[] {
   return [
-    { role: "system", content: STYLE_RULES.replace("70-130 words", "30-70 words") },
+    { role: "system", content: FOLLOWUP_RULES },
     {
       role: "user",
-      content: `Write a short follow-up to my earlier email below. It is sent in the same thread, so reuse the subject "Re: ${original.subject}". The lead has not replied.
-Guidance: ${followupBrief || "Short, friendly bump that adds one new angle and repeats the ask."}
+      content: `Instructions for the follow-up:
+${followupPrompt.trim() || DEFAULT_FOLLOWUP_PROMPT}
+
 Sender first name: ${senderFirstName}
 
---- my earlier email ---
+--- original email (subject: ${original.subject}) ---
 ${original.body}
---- end ---
-
-Lead data:
-${leadBlock(fields)}`,
+--- end ---`,
     },
   ];
 }

@@ -32,20 +32,89 @@ export function randomTimes(n: number, start: Date, end: Date, rand: Rand = Math
   return Array.from({ length: n }, (_, i) => new Date(start.getTime() + slot * i + rand() * slot * 0.8));
 }
 
-/** Per-Mailbox average daily volume over the period, for Mailboxes above the threshold. */
+/** Per-Mailbox average daily volume over the period, for Mailboxes above their threshold (the Daily limit). */
 export function dailyVolumeWarnings(
   perMailbox: Map<number, number>,
   start: Date,
   end: Date,
-  threshold: number,
-): { mailboxId: number; perDay: number }[] {
-  const days = Math.max((end.getTime() - start.getTime()) / 86_400_000, 1);
-  const out: { mailboxId: number; perDay: number }[] = [];
+  threshold: (mailboxId: number) => number,
+): { mailboxId: number; perDay: number; limit: number }[] {
+  const days = Math.max((end.getTime() - start.getTime()) / DAY_MS, 1);
+  const out: { mailboxId: number; perDay: number; limit: number }[] = [];
   for (const [mailboxId, n] of perMailbox) {
     const perDay = Math.ceil(n / days);
-    if (perDay > threshold) out.push({ mailboxId, perDay });
+    const limit = threshold(mailboxId);
+    if (perDay > limit) out.push({ mailboxId, perDay, limit });
   }
   return out;
+}
+
+// ---- Pakistan-time days, sending window and Daily limit (ADR 0003) ----
+
+export const DAY_MS = 86_400_000;
+/** Pakistan has no daylight saving: always UTC+5. */
+const PKT_OFFSET_MS = 5 * 3_600_000;
+
+/** The UTC instant at which the Pakistan-time day containing `now` began. */
+export function pktDayStart(now: Date): Date {
+  const local = now.getTime() + PKT_OFFSET_MS;
+  return new Date(local - (((local % DAY_MS) + DAY_MS) % DAY_MS) - PKT_OFFSET_MS);
+}
+
+/** Pakistan-time calendar date, e.g. "2026-11-23". */
+export function pktDateKey(now: Date): string {
+  return new Date(now.getTime() + PKT_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** Minutes since Pakistan-time midnight. */
+export function pktMinutes(now: Date): number {
+  return Math.floor((now.getTime() - pktDayStart(now).getTime()) / 60_000);
+}
+
+/** "13:00" → 780. Throws on anything that isn't HH:MM. */
+export function parseHm(s: string): number {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s.trim());
+  if (!m) throw new Error(`Invalid time "${s}" (use HH:MM)`);
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/**
+ * The part of the sending window still ahead: today's window from now if it hasn't ended,
+ * otherwise tomorrow's whole window. Window times are Pakistan time, in minutes.
+ */
+export function nextWindow(now: Date, startMin: number, endMin: number): { start: Date; end: Date } {
+  if (endMin <= startMin) throw new Error("Sending window must end after it starts");
+  let day = pktDayStart(now);
+  if (now.getTime() >= day.getTime() + endMin * 60_000) day = new Date(day.getTime() + DAY_MS);
+  const start = new Date(Math.max(day.getTime() + startMin * 60_000, now.getTime()));
+  return { start, end: new Date(day.getTime() + endMin * 60_000) };
+}
+
+/** Tomorrow's sending window (Pakistan time). */
+export function tomorrowWindow(now: Date, startMin: number, endMin: number): { start: Date; end: Date } {
+  const day = new Date(pktDayStart(now).getTime() + DAY_MS);
+  return { start: new Date(day.getTime() + startMin * 60_000), end: new Date(day.getTime() + endMin * 60_000) };
+}
+
+/** What one Mailbox has used of today's Daily limit. */
+export interface DayUsage {
+  /** emails sent today (first emails + Follow-ups) */
+  total: number;
+  /** Follow-ups sent today */
+  followups: number;
+  /** confirmed Follow-ups still due today: their slots are held from first emails */
+  followupsDueToday: number;
+}
+
+/**
+ * Daily limit rule: Follow-ups may use up to the Follow-up share; first emails get the rest of the
+ * Daily limit, minus slots held for Follow-ups still due today.
+ */
+export function mayAddSend(kind: "first" | "followup", u: DayUsage, dailyLimit: number, followupShare: number): boolean {
+  if (u.total >= dailyLimit) return false;
+  if (kind === "followup") return u.followups < followupShare;
+  const held = Math.max(0, Math.min(followupShare - u.followups, u.followupsDueToday));
+  return u.total + held < dailyLimit;
 }
 
 /** Retry delays for transient send failures: 5 min, then 30 min, then give up. */

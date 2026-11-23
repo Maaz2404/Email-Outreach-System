@@ -1,48 +1,345 @@
-// Automatic follow-ups. Built but NOT exposed in the UI yet (docs/scope.md): a campaign only uses
-// this when campaigns.auto_followups = 1 and followup_max > 0, which nothing in the UI sets.
-// Drafts land as status 'draft' (kind 'followup') and still need confirming before they send.
-import { all, get, run, type CampaignRow, type EmailRow } from "./db.ts";
-import { findLead, readLeadList } from "./sheets.ts";
+// Follow-up module (ADR 0003, GLOSSARY.md): the Line-up of unanswered first emails, daily
+// preparation of Follow-up drafts, confirmation into the sending window, removal and expiry.
+import { all, get, run, tx, type EmailRow, type MailboxRow } from "./db.ts";
+import { findLead, readLeadList, sheetsConfigured } from "./sheets.ts";
+import { COL, isChecked } from "./sheetSchema.ts";
 import { buildFollowupMessages, extractJson } from "./prompts.ts";
 import { chat } from "./llm.ts";
 import { rootOf, senderFirstName } from "./campaigns.ts";
 import { isSuppressed } from "./suppression.ts";
+import { dayUsage } from "./dailyLimit.ts";
+import { DAY_MS, nextWindow, pktDateKey, pktMinutes, randomTimes } from "./schedule.ts";
+import { followupSettings, followupWindow, getSetting, setSetting } from "./settings.ts";
 
-export async function createDueFollowupDrafts(): Promise<number> {
-  const campaigns = all<CampaignRow>("SELECT * FROM campaigns WHERE status = 'running' AND auto_followups = 1 AND followup_max > 0");
-  let created = 0;
-  for (const c of campaigns) {
-    const cutoff = new Date(Date.now() - c.followup_wait_days * 86_400_000).toISOString();
-    // latest sent email per lead in this campaign, old enough, no reply, nothing pending
-    const candidates = all<EmailRow>(
-      `SELECT e.* FROM emails e
-       WHERE e.campaign_id = ? AND e.status = 'sent' AND e.sent_at <= ?
-         AND NOT EXISTS (SELECT 1 FROM emails x WHERE x.parent_email_id = e.id)
-         AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.lead_tab = e.lead_tab AND r.lead_key = e.lead_key AND r.kind = 'reply')`,
-      c.id, cutoff,
-    );
-    for (const e of candidates) {
-      const root = rootOf(e);
-      const count = get<{ n: number }>("SELECT COUNT(*) AS n FROM emails WHERE lead_tab = ? AND lead_key = ? AND kind = 'followup' AND campaign_id = ? AND status != 'cancelled'", e.lead_tab, e.lead_key, c.id)!.n;
-      if (count >= c.followup_max || isSuppressed(e.to_addr)) continue;
-      const lead = findLead(await readLeadList(e.lead_tab), e.lead_key);
-      if (!lead) continue;
-      try {
-        const out = extractJson<{ subject?: string; body?: string }>(
-          await chat(buildFollowupMessages(c.followup_brief, lead.fields, { subject: root.subject, body: root.body }, senderFirstName())),
-        );
-        if (!out?.body) continue;
-        run(
-          `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, subject, body, status)
-           VALUES (?, ?, 'followup', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')`,
-          c.id, e.mailbox_id, e.id, e.lead_tab, e.lead_key, e.lead_row, e.lead_org, e.lead_name, e.to_addr,
-          /^re:/i.test(root.subject) ? root.subject : `Re: ${root.subject}`, String(out.body).trim(),
-        );
-        created++;
-      } catch (err) {
-        console.warn(`[followups] #${e.id}:`, (err as Error).message);
+/** A first email joins the Line-up 3 days after it was sent... */
+export const ELIGIBLE_AFTER_MS = 3 * DAY_MS;
+/** ...and leaves it (no new drafts) once it is 7 days old... */
+export const LINEUP_MAX_AGE_MS = 7 * DAY_MS;
+/** ...shown as "last chance" in its final day... */
+export const LAST_CHANCE_MS = 6 * DAY_MS;
+/** ...and any prepared Follow-up still unsent when it is 8 days old is cancelled. */
+export const EXPIRE_AT_MS = 8 * DAY_MS;
+/** Daily automatic preparation, Pakistan time. */
+export const DAILY_PREPARE_MIN = 10 * 60;
+
+const PENDING = ["generating", "draft", "scheduled"];
+const inList = (xs: string[]) => xs.map((x) => `'${x}'`).join(",");
+
+// ---- Line-up ordering (pure) ----
+
+const FIT_ORDER: Record<string, number> = { hot: 0, warm: 1, cold: 2 };
+export function fitRank(fit: string): number {
+  return FIT_ORDER[fit.trim().toLowerCase()] ?? 3;
+}
+
+export interface Orderable {
+  emailId: number;
+  fit: string;
+  sentAt: string;
+  rank: number | null;
+}
+
+const byFit = (a: Orderable, b: Orderable) => fitRank(a.fit) - fitRank(b.fit) || a.sentAt.localeCompare(b.sentAt) || a.emailId - b.emailId;
+
+/**
+ * Fit order (Hot → Warm → Cold, then oldest first), except that entries moved by hand keep their
+ * manual order. Newcomers without a manual position take their Fit slot; the slots of manually
+ * ordered entries are filled in their manual order.
+ */
+export function orderLineup<T extends Orderable>(items: T[]): T[] {
+  const byDefault = [...items].sort(byFit);
+  const manual = items.filter((i) => i.rank !== null).sort((a, b) => a.rank! - b.rank! || byFit(a, b));
+  let k = 0;
+  return byDefault.map((i) => (i.rank === null ? i : manual[k++]));
+}
+
+// ---- Line-up (reads the sheet for Fit and email_reply) ----
+
+export interface LineupEntry extends Orderable {
+  mailboxId: number;
+  leadTab: string;
+  leadOrg: string;
+  leadName: string;
+  toAddr: string;
+  subject: string;
+  ageDays: number;
+  lastChance: boolean;
+}
+
+export interface MailboxLineup {
+  mailboxId: number;
+  email: string;
+  status: string;
+  dailyLimit: number;
+  followupShare: number;
+  sentToday: number;
+  followupsSentToday: number;
+  /** Follow-ups drafted or confirmed and not yet sent */
+  pending: number;
+  /** how many of the top entries the next preparation drafts */
+  cut: number;
+  entries: LineupEntry[];
+}
+
+type Candidate = EmailRow & { rank: number | null };
+
+function candidates(now: Date, removed: boolean): Candidate[] {
+  const newest = new Date(now.getTime() - ELIGIBLE_AFTER_MS).toISOString();
+  const oldest = new Date(now.getTime() - (removed ? EXPIRE_AT_MS : LINEUP_MAX_AGE_MS)).toISOString();
+  return all<Candidate>(
+    `SELECT e.*, f.rank AS rank FROM emails e
+     LEFT JOIN followup_marks f ON f.email_id = e.id
+     WHERE e.kind = 'first' AND e.status = 'sent' AND e.mailbox_id IS NOT NULL
+       AND e.sent_at > ? ${removed ? "" : "AND e.sent_at <= ?"}
+       AND COALESCE(f.removed, 0) = ?
+       AND NOT EXISTS (SELECT 1 FROM emails x WHERE x.kind = 'followup' AND x.lead_tab = e.lead_tab AND x.lead_key = e.lead_key AND x.status != 'cancelled')
+       AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.kind = 'reply' AND COALESCE(r.category, '') != 'out_of_office'
+                       AND ((r.lead_tab = e.lead_tab AND r.lead_key = e.lead_key) OR r.from_addr = e.to_addr))`,
+    ...(removed ? [oldest, 1] : [oldest, newest, 0]),
+  );
+}
+
+/** Fit and email_reply from the sheet, per Lead. A sheet that can't be read just leaves Fit blank. */
+async function sheetFacts(rows: Candidate[]): Promise<Map<number, { fit: string; replied: boolean }>> {
+  const out = new Map<number, { fit: string; replied: boolean }>();
+  if (!sheetsConfigured()) return out;
+  for (const tab of new Set(rows.map((r) => r.lead_tab))) {
+    try {
+      const list = await readLeadList(tab);
+      for (const r of rows.filter((x) => x.lead_tab === tab)) {
+        const lead = findLead(list, r.lead_key);
+        if (lead) out.set(r.id, { fit: lead.fields[COL.fit] ?? "", replied: isChecked(lead.fields[COL.emailReply]) });
       }
+    } catch (e) {
+      console.warn(`[followups] reading ${tab}:`, (e as Error).message);
     }
   }
-  return created;
+  return out;
+}
+
+function toEntry(r: Candidate, fit: string, now: Date): LineupEntry {
+  const age = now.getTime() - new Date(r.sent_at!).getTime();
+  return {
+    emailId: r.id, mailboxId: r.mailbox_id!, leadTab: r.lead_tab, leadOrg: r.lead_org, leadName: r.lead_name,
+    toAddr: r.to_addr, subject: r.subject, sentAt: r.sent_at!, fit, rank: r.rank,
+    ageDays: Math.floor(age / DAY_MS), lastChance: age >= LAST_CHANCE_MS,
+  };
+}
+
+export async function lineup(now: Date = new Date()): Promise<{ mailboxes: MailboxLineup[]; removed: LineupEntry[] }> {
+  const rows = candidates(now, false).filter((r) => !isSuppressed(r.to_addr));
+  const removedRows = candidates(now, true);
+  const facts = await sheetFacts([...rows, ...removedRows]);
+  const entries = rows.filter((r) => !facts.get(r.id)?.replied).map((r) => toEntry(r, facts.get(r.id)?.fit ?? "", now));
+
+  const mailboxes = all<MailboxRow>("SELECT * FROM mailboxes ORDER BY id").map((mb): MailboxLineup => {
+    const usage = dayUsage(mb.id, now);
+    const pending = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM emails WHERE kind = 'followup' AND mailbox_id = ? AND status IN (${inList(PENDING)})`,
+      mb.id,
+    )!.n;
+    return {
+      mailboxId: mb.id, email: mb.email, status: mb.status, dailyLimit: mb.daily_limit, followupShare: mb.followup_share,
+      sentToday: usage.total, followupsSentToday: usage.followups, pending,
+      cut: Math.max(0, mb.followup_share - pending - usage.followups),
+      entries: orderLineup(entries.filter((e) => e.mailboxId === mb.id)),
+    };
+  });
+  const removed = removedRows.map((r) => toEntry(r, facts.get(r.id)?.fit ?? "", now));
+  return { mailboxes: mailboxes.filter((m) => m.entries.length || m.pending || m.followupsSentToday || m.status === "ok"), removed };
+}
+
+// ---- Line-up actions ----
+
+function firstEmail(id: number): EmailRow {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", id);
+  if (!e || e.kind !== "first") throw new Error("Not a first email");
+  return e;
+}
+
+function setRank(emailId: number, rank: number | null): void {
+  run(
+    "INSERT INTO followup_marks (email_id, rank) VALUES (?, ?) ON CONFLICT(email_id) DO UPDATE SET rank = excluded.rank",
+    emailId, rank,
+  );
+}
+
+/** Move one entry up or down its Mailbox's Line-up; the whole visible order becomes manual. */
+export async function moveInLineup(emailId: number, direction: "up" | "down", now: Date = new Date()): Promise<void> {
+  const e = firstEmail(emailId);
+  const list = (await lineup(now)).mailboxes.find((m) => m.mailboxId === e.mailbox_id)?.entries ?? [];
+  const i = list.findIndex((x) => x.emailId === emailId);
+  if (i === -1) throw new Error("That email is not in the Line-up");
+  const j = direction === "up" ? i - 1 : i + 1;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  tx(() => list.forEach((x, k) => setRank(x.emailId, k)));
+}
+
+/** Back to Fit order for one Mailbox. */
+export function resetLineupOrder(mailboxId: number): void {
+  run("UPDATE followup_marks SET rank = NULL WHERE email_id IN (SELECT id FROM emails WHERE mailbox_id = ?)", mailboxId);
+}
+
+/** Removed from follow-up: never offered again; any Follow-up waiting for it is cancelled. */
+export function removeFromFollowup(emailId: number): void {
+  const e = firstEmail(emailId);
+  tx(() => {
+    run(
+      "INSERT INTO followup_marks (email_id, removed, rank) VALUES (?, 1, NULL) ON CONFLICT(email_id) DO UPDATE SET removed = 1, rank = NULL",
+      emailId,
+    );
+    run(
+      `UPDATE emails SET status = 'cancelled', last_error = 'removed from follow-up'
+       WHERE kind = 'followup' AND lead_tab = ? AND lead_key = ? AND status IN (${inList(PENDING)})`,
+      e.lead_tab, e.lead_key,
+    );
+  });
+}
+
+/** Undo a removal while the first email is still young enough to be followed up. */
+export function restoreToFollowup(emailId: number, now: Date = new Date()): void {
+  const e = firstEmail(emailId);
+  if (!e.sent_at || now.getTime() - new Date(e.sent_at).getTime() >= EXPIRE_AT_MS) throw new Error("Too old to follow up now");
+  run("UPDATE followup_marks SET removed = 0 WHERE email_id = ?", emailId);
+}
+
+// ---- Preparing drafts ----
+
+/** Draft Follow-ups for the top of each Mailbox's Line-up, up to its cut. Returns how many. */
+export async function prepareFollowups(now: Date = new Date(), mailboxId?: number): Promise<number> {
+  const { mailboxes } = await lineup(now);
+  const ids = tx(() => {
+    const out: number[] = [];
+    for (const m of mailboxes) {
+      if (mailboxId !== undefined && m.mailboxId !== mailboxId) continue;
+      for (const entry of m.entries.slice(0, m.cut)) {
+        const parent = get<EmailRow>("SELECT * FROM emails WHERE id = ?", entry.emailId)!;
+        const taken = get(
+          "SELECT 1 FROM emails WHERE kind = 'followup' AND lead_tab = ? AND lead_key = ? AND status != 'cancelled'",
+          parent.lead_tab, parent.lead_key,
+        );
+        if (taken) continue;
+        const root = rootOf(parent);
+        out.push(
+          run(
+            `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, subject, body, status, prepared)
+             VALUES (?, ?, 'followup', ?, ?, ?, ?, ?, ?, ?, ?, '', 'generating', 1)`,
+            parent.campaign_id, parent.mailbox_id, parent.id, parent.lead_tab, parent.lead_key, parent.lead_row, parent.lead_org,
+            parent.lead_name, parent.to_addr, /^re:/i.test(root.subject) ? root.subject : `Re: ${root.subject}`,
+          ).lastInsertRowid,
+        );
+      }
+    }
+    return out;
+  });
+  void generateFollowups(ids);
+  return ids.length;
+}
+
+let queue: number[] = [];
+let working = false;
+
+/** Background LLM drafting, one at a time (the UI polls). */
+export async function generateFollowups(ids: number[]): Promise<void> {
+  queue.push(...ids);
+  if (working) return;
+  working = true;
+  try {
+    while (queue.length) {
+      const id = queue.shift()!;
+      await draftOne(id).catch((e) =>
+        run("UPDATE emails SET status = 'draft', last_error = ? WHERE id = ? AND status = 'generating'", `Drafting failed: ${(e as Error).message}`.slice(0, 500), id),
+      );
+    }
+  } finally {
+    working = false;
+  }
+}
+
+async function draftOne(id: number): Promise<void> {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", id);
+  if (!e || e.status !== "generating" || !e.parent_email_id) return;
+  const root = rootOf(e);
+  const content = await chat(buildFollowupMessages(followupSettings().prompt, { subject: root.subject, body: root.body }, senderFirstName()), { temperature: 0.8 });
+  const out = extractJson<{ body?: string }>(content);
+  if (!out?.body) throw new Error("LLM did not return a body JSON");
+  run("UPDATE emails SET body = ?, status = 'draft', last_error = NULL WHERE id = ? AND status = 'generating'", String(out.body).trim(), id);
+}
+
+function followup(id: number): EmailRow {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", id);
+  if (!e || e.kind !== "followup") throw new Error("Not a Follow-up");
+  return e;
+}
+
+export function regenerateFollowup(id: number): void {
+  const e = followup(id);
+  if (!["draft", "scheduled"].includes(e.status)) throw new Error("Only unsent Follow-ups can be regenerated");
+  run("UPDATE emails SET status = 'generating', scheduled_at = NULL, last_error = NULL WHERE id = ?", id);
+  void generateFollowups([id]);
+}
+
+// ---- Confirming ----
+
+/** Confirm drafts: each Mailbox's spread at random times over what is left of the sending window. */
+export function confirmFollowups(ids: number[] | "all", now: Date = new Date()): number {
+  const drafts = all<EmailRow>("SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND body != '' ORDER BY id")
+    .filter((e) => ids === "all" || ids.includes(e.id));
+  const { startMin, endMin } = followupWindow();
+  const win = nextWindow(now, startMin, endMin);
+  const byMailbox = new Map<number, number[]>();
+  for (const d of drafts) byMailbox.set(d.mailbox_id!, [...(byMailbox.get(d.mailbox_id!) ?? []), d.id]);
+  tx(() => {
+    for (const list of byMailbox.values()) {
+      const times = randomTimes(list.length, win.start, win.end);
+      list.forEach((id, i) => run("UPDATE emails SET status = 'scheduled', scheduled_at = ?, last_error = NULL WHERE id = ?", times[i].toISOString(), id));
+    }
+  });
+  return drafts.length;
+}
+
+export function unconfirmFollowup(id: number): void {
+  followup(id);
+  run("UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE id = ? AND status = 'scheduled'", id);
+}
+
+// ---- Expiry and the daily run ----
+
+/** Cancel prepared Follow-ups still unsent once their first email is 8 days old. */
+export function expireFollowups(now: Date = new Date()): number {
+  const cutoff = new Date(now.getTime() - EXPIRE_AT_MS).toISOString();
+  return run(
+    `UPDATE emails SET status = 'cancelled', last_error = 'expired: first email is 8 days old'
+     WHERE kind = 'followup' AND prepared = 1 AND status IN (${inList(PENDING)})
+       AND parent_email_id IN (SELECT id FROM emails WHERE sent_at <= ?)`,
+    cutoff,
+  ).changes;
+}
+
+/** Called every scheduler tick: once per Pakistan day, at or after 10:00, prepare drafts. */
+export async function runDailyPreparation(now: Date = new Date()): Promise<number | null> {
+  if (pktMinutes(now) < DAILY_PREPARE_MIN) return null;
+  const today = pktDateKey(now);
+  if (getSetting("followup_last_prepare") === today) return null;
+  setSetting("followup_last_prepare", today);
+  return prepareFollowups(now);
+}
+
+// ---- Review list ----
+
+export type FollowupView = EmailRow & { mailbox_email: string | null; parent_sent_at: string | null };
+
+/** Follow-ups waiting for review or sending, plus the last 7 days of sent/failed ones. */
+export function followupReview(now: Date = new Date()): FollowupView[] {
+  const since = new Date(now.getTime() - 7 * DAY_MS).toISOString();
+  return all<FollowupView>(
+    `SELECT e.*, m.email AS mailbox_email, p.sent_at AS parent_sent_at
+     FROM emails e LEFT JOIN mailboxes m ON m.id = e.mailbox_id LEFT JOIN emails p ON p.id = e.parent_email_id
+     WHERE e.kind = 'followup'
+       AND (e.status IN ('generating','draft','scheduled','sending') OR (e.status IN ('sent','bounced','failed') AND COALESCE(e.sent_at, e.created_at) >= ?))
+     ORDER BY CASE e.status WHEN 'generating' THEN 0 WHEN 'draft' THEN 1 WHEN 'scheduled' THEN 2 WHEN 'sending' THEN 3 ELSE 4 END,
+              COALESCE(e.scheduled_at, e.sent_at, e.created_at)`,
+    since,
+  );
 }

@@ -10,6 +10,10 @@ Single-user cold outreach: leads researched into the Lead Engine sheet are turne
 One person at one organisation, held as one row on an ICP's lead tab in the Lead Engine sheet and identified by Website + Contact. The sheet is the source of truth for every lead field.
 _Avoid_: Contact, prospect, record
 
+**Fit**:
+A Lead's score from research: Hot, Warm or Cold. It decides which Leads get attention first.
+_Avoid_: Hotness, priority, score
+
 **Lead list**:
 One ICP lead tab (e.g. `Agencies`, `Gulf Marketplaces`), or a new tab/sheet, all sharing one standard header.
 _Avoid_: Lead database, list
@@ -33,8 +37,32 @@ A list of confirmed emails waiting to be sent at random intervals within a chose
 _Avoid_: Queue, batch, sequence
 
 **Follow-up**:
-A later email to a Lead, written by hand for one sent email and sent from the same Mailbox in the same thread.
-_Avoid_: Bump, step
+The one later email to a Lead who has not replied to a first email, sent as a reply in the same thread from the same Mailbox. Either prepared by the Follow-up module and confirmed, or written by hand. A Lead gets at most one.
+_Avoid_: Bump, step, sequence
+
+**Daily limit**:
+The most emails one Mailbox may send in one Pakistan-time day, counting first emails and Follow-ups from every Campaign. Emails that would exceed it wait for the next day.
+_Avoid_: Quota, cap, throttle
+
+**Follow-up share**:
+The part of a Mailbox's Daily limit that Follow-ups may use each day. First emails may use whatever the Follow-ups leave unused.
+_Avoid_: Split, reserve
+
+**Follow-up module**:
+The part of the app, separate from Campaigns, that each day picks unanswered first emails, has the LLM write their Follow-ups from the Follow-up prompt, and holds them for confirmation.
+_Avoid_: Follow-up campaign, sequence
+
+**Line-up**:
+A Mailbox's ranked list of first emails eligible for a Follow-up, ordered by Fit, then age, unless reordered by hand. The top entries, up to the Follow-up share, are the next to be drafted.
+_Avoid_: Queue, schedule, backlog
+
+**Removed from follow-up**:
+A first email that was taken out of the Line-up by hand and will never get a Follow-up.
+_Avoid_: Excluded, skipped, blacklisted
+
+**Follow-up prompt**:
+The one editable instruction the LLM follows when writing every Follow-up.
+_Avoid_: Template, follow-up brief
 
 **Drafting brief**:
 A Campaign's instructions to the LLM, in one of two methods: **4-step** (Personalisation, Who am I, Offer, CTA, followed in meaning and tone but not copied word for word) or **Example email** (one full email to imitate). Either method may also carry optional **Model emails**: past emails that got good results.

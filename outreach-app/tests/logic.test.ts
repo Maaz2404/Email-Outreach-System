@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { leadKey, normalizeDomain, isValidEmail } from "../lib/leadIdentity.ts";
 import { rowsToLeads, colLetter, mapHeader, STANDARD_HEADER } from "../lib/sheetSchema.ts";
-import { assignEqually, randomTimes, dailyVolumeWarnings, nextRetryAt } from "../lib/schedule.ts";
+import {
+  assignEqually, randomTimes, dailyVolumeWarnings, nextRetryAt, pktDayStart, pktDateKey, pktMinutes, parseHm, nextWindow, mayAddSend,
+} from "../lib/schedule.ts";
+import { orderLineup, fitRank } from "../lib/followups.ts";
 import { isBounce, bouncedRecipients, isAutoReply, type InboundView } from "../lib/inboundDetect.ts";
 import { extractJson, buildDraftMessages } from "../lib/prompts.ts";
 
@@ -63,7 +66,53 @@ test("randomTimes stays inside the period, is ordered and never collides", () =>
 test("daily volume warning only above the threshold", () => {
   const start = new Date("2026-11-20T00:00:00Z");
   const end = new Date("2026-11-22T00:00:00Z");
-  assert.deepEqual(dailyVolumeWarnings(new Map([[1, 100], [2, 101]]), start, end, 50), [{ mailboxId: 2, perDay: 51 }]);
+  assert.deepEqual(dailyVolumeWarnings(new Map([[1, 100], [2, 101]]), start, end, () => 50), [{ mailboxId: 2, perDay: 51, limit: 50 }]);
+  assert.deepEqual(dailyVolumeWarnings(new Map([[1, 70], [2, 70]]), start, end, (m) => (m === 1 ? 30 : 40)), [{ mailboxId: 1, perDay: 35, limit: 30 }]);
+});
+
+test("Pakistan days start at 19:00 UTC and have no DST", () => {
+  assert.equal(pktDayStart(new Date("2026-11-23T18:59:00Z")).toISOString(), "2026-11-22T19:00:00.000Z");
+  assert.equal(pktDayStart(new Date("2026-11-23T19:00:00Z")).toISOString(), "2026-11-23T19:00:00.000Z");
+  assert.equal(pktDateKey(new Date("2026-11-23T19:30:00Z")), "2026-11-24");
+  assert.equal(pktMinutes(new Date("2026-11-23T05:00:00Z")), 600, "05:00 UTC is 10:00 PKT");
+  assert.equal(parseHm("13:00"), 780);
+  assert.throws(() => parseHm("25:00"));
+});
+
+test("sending window: rest of today's, or tomorrow's once it has ended", () => {
+  const [s, e] = [13 * 60, 22 * 60]; // 08:00-17:00 UTC
+  const before = nextWindow(new Date("2026-11-23T03:00:00Z"), s, e);
+  assert.deepEqual([before.start.toISOString(), before.end.toISOString()], ["2026-11-23T08:00:00.000Z", "2026-11-23T17:00:00.000Z"]);
+  const during = nextWindow(new Date("2026-11-23T10:00:00Z"), s, e);
+  assert.equal(during.start.toISOString(), "2026-11-23T10:00:00.000Z");
+  const after = nextWindow(new Date("2026-11-23T17:30:00Z"), s, e);
+  assert.equal(after.start.toISOString(), "2026-11-24T08:00:00.000Z");
+  assert.throws(() => nextWindow(new Date(), e, s));
+});
+
+test("Daily limit: Follow-ups capped at their share, first emails get the rest minus held slots", () => {
+  const u = (total: number, followups: number, followupsDueToday = 0) => ({ total, followups, followupsDueToday });
+  assert.equal(mayAddSend("followup", u(10, 14), 30, 15), true);
+  assert.equal(mayAddSend("followup", u(10, 15), 30, 15), false, "share used up");
+  assert.equal(mayAddSend("followup", u(30, 5), 30, 15), false, "daily limit reached");
+  assert.equal(mayAddSend("first", u(29, 4), 30, 15), true, "4 Follow-ups sent → first emails may use the other 26");
+  assert.equal(mayAddSend("first", u(25, 4, 2), 30, 15), true);
+  assert.equal(mayAddSend("first", u(28, 4, 2), 30, 15), false, "2 Follow-ups still due today hold 2 slots");
+  assert.equal(mayAddSend("first", u(14, 0, 15), 30, 15), true);
+  assert.equal(mayAddSend("first", u(15, 0, 15), 30, 15), false, "15 confirmed Follow-ups still due hold their slots");
+  assert.equal(mayAddSend("first", u(15, 0, 40), 30, 15), false, "held slots never exceed the share");
+  assert.equal(mayAddSend("first", u(16, 0, 40), 30, 15), false);
+  assert.equal(mayAddSend("first", u(14, 0, 40), 30, 15), true);
+});
+
+test("Line-up: Fit then oldest; manual order keeps its slots; newcomers take their Fit slot", () => {
+  const e = (emailId: number, fit: string, sentAt: string, rank: number | null = null) => ({ emailId, fit, sentAt, rank });
+  assert.deepEqual([fitRank("Hot"), fitRank(" warm "), fitRank("Cold"), fitRank("")], [0, 1, 2, 3]);
+  const byFit = orderLineup([e(1, "Cold", "2026-11-01"), e(2, "Hot", "2026-11-03"), e(3, "Hot", "2026-11-02"), e(4, "", "2026-11-01"), e(5, "Warm", "2026-11-05")]);
+  assert.deepEqual(byFit.map((x) => x.emailId), [3, 2, 5, 1, 4]);
+  // 1 (Cold) was moved above 2 (Hot) by hand; 3 (Hot, older) arrived later without a rank
+  const mixed = orderLineup([e(1, "Cold", "2026-11-01", 0), e(2, "Hot", "2026-11-03", 1), e(3, "Hot", "2026-11-02")]);
+  assert.deepEqual(mixed.map((x) => x.emailId), [3, 1, 2]);
 });
 
 test("retry delays are 5 then 30 minutes, then give up", () => {

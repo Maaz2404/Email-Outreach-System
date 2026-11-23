@@ -46,7 +46,7 @@ export function createCampaign(name: string): number {
   return run("INSERT INTO campaigns (name) VALUES (?)", name.trim()).lastInsertRowid;
 }
 
-const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "followup_brief"] as const;
+const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email"] as const;
 
 export function updateCampaign(id: number, patch: Record<string, unknown>): void {
   getCampaign(id);
@@ -256,7 +256,8 @@ export function unconfirm(emailId: number): void {
 
 /**
  * Give every confirmed (and not-yet-sent scheduled) first email a random time inside the period,
- * per Mailbox. Returns warnings instead of applying when a Mailbox would exceed DAILY_WARN/day.
+ * per Mailbox. Returns warnings instead of applying when a Mailbox would average more than its
+ * Daily limit per day (the sender would push the excess past the period end).
  */
 export function schedule(campaignId: number, startIso: string, endIso: string, force: boolean) {
   const c = getCampaign(campaignId);
@@ -284,8 +285,8 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   }
 
   const effectiveStart = new Date(Math.max(start.getTime(), Date.now()));
-  const threshold = Number(process.env.DAILY_WARN || 50);
-  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length])), effectiveStart, end, threshold).map((w) => ({
+  const limitOf = (m: number) => get<{ daily_limit: number }>("SELECT daily_limit FROM mailboxes WHERE id = ?", m)?.daily_limit ?? 30;
+  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length])), effectiveStart, end, limitOf).map((w) => ({
     ...w,
     email: get<{ email: string }>("SELECT email FROM mailboxes WHERE id = ?", w.mailboxId)?.email ?? String(w.mailboxId),
   }));
@@ -307,18 +308,27 @@ export function setState(campaignId: number, action: "pause" | "resume" | "archi
   else if (action === "resume" && c.status === "paused") run("UPDATE campaigns SET status = 'running' WHERE id = ?", campaignId);
   else if (action === "archive") {
     tx(() => {
-      run("UPDATE emails SET status = 'cancelled' WHERE campaign_id = ? AND status IN ('draft','generating','confirmed','scheduled')", campaignId);
+      // Follow-ups are not part of a Campaign's lifecycle (ADR 0003): only first emails are cancelled.
+      run("UPDATE emails SET status = 'cancelled' WHERE campaign_id = ? AND kind = 'first' AND status IN ('draft','generating','confirmed','scheduled')", campaignId);
       run("UPDATE campaigns SET status = 'archived' WHERE id = ?", campaignId);
     });
   } else throw new Error(`Can't ${action} a campaign that is ${c.status}`);
 }
 
-/** Manual follow-up: typed by hand, sent ASAP from the same Mailbox in the same thread. */
+/**
+ * Manual Follow-up: typed by hand, sent as soon as the Mailbox's Daily limit allows, from the same
+ * Mailbox in the same thread. A Lead gets at most one Follow-up, manual or prepared.
+ */
 export function manualFollowup(parentId: number, body: string, subject?: string): number {
   const parent = get<EmailRow>("SELECT * FROM emails WHERE id = ?", parentId);
   if (!parent || parent.status !== "sent") throw new Error("Follow-ups can only be sent on a sent email");
   if (!body.trim()) throw new Error("Follow-up text is empty");
   if (isSuppressed(parent.to_addr)) throw new Error("That address is on the Suppression list");
+  const existing = get<{ status: string }>(
+    "SELECT status FROM emails WHERE kind = 'followup' AND lead_tab = ? AND lead_key = ? AND status != 'cancelled' LIMIT 1",
+    parent.lead_tab, parent.lead_key,
+  );
+  if (existing) throw new Error(`This Lead already has a Follow-up (${existing.status}); edit it on the Follow-ups tab.`);
   const root = rootOf(parent);
   const subj = subject?.trim() || (/^re:/i.test(root.subject) ? root.subject : `Re: ${root.subject}`);
   return run(

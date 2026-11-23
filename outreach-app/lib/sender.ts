@@ -6,6 +6,7 @@ import { addSuppression, isSuppressed } from "./suppression.ts";
 import { markMailboxError } from "./mailboxes.ts";
 import { queueLeadUpdate } from "./sheetSync.ts";
 import { COL } from "./sheetSchema.ts";
+import { deferredTime, maySend } from "./dailyLimit.ts";
 
 function threadOf(e: EmailRow): { inReplyTo: string | null; references: string[] } {
   const chain: string[] = [];
@@ -73,20 +74,31 @@ export async function sendEmail(e: EmailRow): Promise<"sent" | "retry" | "failed
   return "sent";
 }
 
-/** One due email per healthy Mailbox per tick keeps spacing honest. */
-export async function sendDue(): Promise<void> {
-  const due = all<EmailRow>(
-    `SELECT e.* FROM emails e
+/**
+ * One due email per healthy Mailbox per tick keeps spacing honest. An email the Mailbox's Daily
+ * limit can't take today moves to tomorrow (ADR 0003) and the next due one is tried instead.
+ */
+export async function sendDue(now: Date = new Date()): Promise<void> {
+  const due = all<EmailRow & { daily_limit: number; followup_share: number }>(
+    `SELECT e.*, m.daily_limit, m.followup_share FROM emails e
      JOIN campaigns c ON c.id = e.campaign_id
      JOIN mailboxes m ON m.id = e.mailbox_id
      WHERE e.status = 'scheduled' AND e.scheduled_at <= ? AND m.status = 'ok'
        AND (c.status = 'running' OR e.kind = 'followup')
      ORDER BY e.scheduled_at`,
-    nowIso(),
+    now.toISOString(),
   );
   const seen = new Set<number>();
   for (const e of due) {
     if (seen.has(e.mailbox_id!)) continue;
+    if (!maySend(e.kind, { id: e.mailbox_id!, daily_limit: e.daily_limit, followup_share: e.followup_share }, now)) {
+      run(
+        "UPDATE emails SET scheduled_at = ?, deferrals = deferrals + 1 WHERE id = ? AND status = 'scheduled'",
+        deferredTime(e.kind, now).toISOString(), e.id,
+      );
+      console.log(`[send] #${e.id} ${e.to_addr}: daily limit reached, moved to tomorrow`);
+      continue;
+    }
     seen.add(e.mailbox_id!);
     try {
       const r = await sendEmail(e);

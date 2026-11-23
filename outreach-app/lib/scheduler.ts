@@ -1,9 +1,9 @@
-// In-process background loop: send due emails, poll inboxes, flush sheet writes.
+// In-process background loop: send due emails, poll inboxes, flush sheet writes, run the Follow-up module.
 import { all, type MailboxRow } from "./db.ts";
 import { recoverInterrupted, sendDue } from "./sender.ts";
 import { pollMailbox } from "./replies.ts";
 import { flushSheetWrites } from "./sheetSync.ts";
-import { createDueFollowupDrafts } from "./followups.ts";
+import { expireFollowups, runDailyPreparation } from "./followups.ts";
 
 const TICK_MS = 15_000;
 const g = globalThis as unknown as { __outreachScheduler?: { startedAt: string; lastTick: string | null; lastError: string | null } };
@@ -13,7 +13,6 @@ export function schedulerStatus() {
 }
 
 let busy = false;
-let lastFollowupRun = 0;
 
 async function tick() {
   if (busy) return;
@@ -34,10 +33,10 @@ async function tick() {
       }
     }
 
-    if (Date.now() - lastFollowupRun > 10 * 60_000) {
-      lastFollowupRun = Date.now();
-      await createDueFollowupDrafts();
-    }
+    const expired = expireFollowups();
+    if (expired) console.log(`[followups] ${expired} expired`);
+    const prepared = await runDailyPreparation();
+    if (prepared !== null) console.log(`[followups] daily preparation: ${prepared} drafted`);
     state.lastError = null;
   } catch (e) {
     state.lastError = (e as Error).message;
