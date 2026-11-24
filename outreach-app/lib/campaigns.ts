@@ -74,18 +74,10 @@ export function campaignMailboxIds(id: number): number[] {
   return all<{ mailbox_id: number }>("SELECT mailbox_id FROM campaign_mailboxes WHERE campaign_id = ? ORDER BY mailbox_id", id).map((r) => r.mailbox_id);
 }
 
-/** A Mailbox belongs to at most one non-archived Campaign. */
+/** A Mailbox can serve any number of Campaigns; its Daily limit is shared across all of them. */
 export function setCampaignMailboxes(id: number, mailboxIds: number[]): void {
   const c = getCampaign(id);
   if (c.status === "archived") throw new Error("Campaign is archived");
-  for (const m of mailboxIds) {
-    const other = get<{ name: string }>(
-      `SELECT c.name FROM campaign_mailboxes cm JOIN campaigns c ON c.id = cm.campaign_id
-       WHERE cm.mailbox_id = ? AND cm.campaign_id != ? AND c.status != 'archived'`,
-      m, id,
-    );
-    if (other) throw new Error(`That Mailbox is already used by campaign "${other.name}".`);
-  }
   tx(() => {
     const removed = campaignMailboxIds(id).filter((m) => !mailboxIds.includes(m));
     run("DELETE FROM campaign_mailboxes WHERE campaign_id = ?", id);
@@ -295,8 +287,16 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
 
   const effectiveStart = new Date(Math.max(start.getTime(), Date.now()));
   const limitOf = (m: number) => get<{ daily_limit: number }>("SELECT daily_limit FROM mailboxes WHERE id = ?", m)?.daily_limit ?? 30;
-  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length])), effectiveStart, end, limitOf).map((w) => ({
+  // the Daily limit is per Mailbox, so emails other Campaigns already have queued on it in this period count too
+  const fromOthers = (m: number) => get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM emails WHERE mailbox_id = ? AND campaign_id != ? AND kind = 'first'
+       AND status = 'scheduled' AND scheduled_at >= ? AND scheduled_at <= ?`,
+    m, campaignId, effectiveStart.toISOString(), end.toISOString(),
+  )!.n;
+  const others = new Map([...byMailbox.keys()].map((m) => [m, fromOthers(m)]));
+  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length + others.get(m)!])), effectiveStart, end, limitOf).map((w) => ({
     ...w,
+    others: others.get(w.mailboxId) ?? 0,
     email: get<{ email: string }>("SELECT email FROM mailboxes WHERE id = ?", w.mailboxId)?.email ?? String(w.mailboxId),
   }));
   if (warnings.length && !force) return { applied: false, warnings, count: pending.length };

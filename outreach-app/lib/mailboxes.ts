@@ -10,20 +10,19 @@ export const PRESETS = {
 } as const;
 
 export type PublicMailbox = Omit<MailboxRow, "password_enc"> & {
-  campaign_id: number | null; campaign_name: string | null; sent_today: number; followups_sent_today: number;
+  campaigns: { id: number; name: string }[]; sent_today: number; followups_sent_today: number;
 };
 
 export function listMailboxes(): PublicMailbox[] {
-  return all<PublicMailbox & { password_enc?: string }>(
-    `SELECT m.*, c.id AS campaign_id, c.name AS campaign_name
+  return all<Omit<PublicMailbox, "campaigns"> & { password_enc?: string; campaigns_json: string }>(
+    `SELECT m.*,
+       (SELECT json_group_array(json_object('id', c.id, 'name', c.name)) FROM campaign_mailboxes cm JOIN campaigns c ON c.id = cm.campaign_id
+        WHERE cm.mailbox_id = m.id AND c.status != 'archived') AS campaigns_json
      FROM mailboxes m
-     LEFT JOIN campaigns c ON c.id = (
-       SELECT cm.campaign_id FROM campaign_mailboxes cm JOIN campaigns c2 ON c2.id = cm.campaign_id
-       WHERE cm.mailbox_id = m.id AND c2.status != 'archived' LIMIT 1)
      ORDER BY m.id`,
-  ).map(({ password_enc: _, ...rest }) => {
+  ).map(({ password_enc: _, campaigns_json, ...rest }) => {
     const u = dayUsage(rest.id, new Date());
-    return { ...rest, sent_today: u.total, followups_sent_today: u.followups };
+    return { ...rest, campaigns: JSON.parse(campaigns_json || "[]"), sent_today: u.total, followups_sent_today: u.followups };
   });
 }
 

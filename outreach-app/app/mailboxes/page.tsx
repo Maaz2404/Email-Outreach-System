@@ -6,7 +6,7 @@ import { Badge, ErrorBar, Modal } from "@/components/ui";
 interface Mailbox {
   id: number; label: string; email: string; display_name: string; smtp_host: string; smtp_port: number; smtp_secure: number;
   imap_host: string; imap_port: number; username: string; save_to_sent: number; status: string; last_error: string | null;
-  imap_last_poll: string | null; campaign_name: string | null;
+  imap_last_poll: string | null; campaigns: { id: number; name: string }[];
   daily_limit: number; followup_share: number; sent_today: number; followups_sent_today: number;
 }
 type Preset = { smtp_host: string; smtp_port: number; smtp_secure: number; imap_host: string; imap_port: number; save_to_sent: number };
@@ -78,7 +78,7 @@ export default function MailboxesPage() {
               <td><strong>{m.email}</strong><div className="muted small-text">{m.display_name}{m.label !== m.email ? ` · ${m.label}` : ""}</div></td>
               <td><Badge value={m.status} />{m.last_error && <div className="small-text" style={{ color: "var(--bad)" }}>{m.last_error}</div>}{testResult[m.id] && <div className="small-text muted">{testResult[m.id]}</div>}</td>
               <td className="small-text muted">{m.smtp_host}:{m.smtp_port} · {m.imap_host}:{m.imap_port}{m.save_to_sent ? " · copies to Sent" : ""}</td>
-              <td className="small-text">{m.campaign_name ?? <span className="muted">free</span>}</td>
+              <td className="small-text">{m.campaigns.length ? m.campaigns.map((c) => c.name).join(", ") : <span className="muted">none</span>}</td>
               <td className="small-text">{m.sent_today}/{m.daily_limit}<div className="muted">Follow-ups {m.followups_sent_today}/{m.followup_share}</div></td>
               <td className="small-text">{fmtDate(m.imap_last_poll)}</td>
               <td className="row">

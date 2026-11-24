@@ -13,7 +13,7 @@ interface Email {
   mailbox_id: number | null; mailbox_email: string | null; replied: number; attempts: number; deferrals: number;
 }
 interface Detail { campaign: Campaign; mailboxIds: number[]; emails: Email[] }
-interface Mailbox { id: number; email: string; label: string; status: string; last_error: string | null; campaign_id: number | null; campaign_name: string | null }
+interface Mailbox { id: number; email: string; label: string; status: string; last_error: string | null; campaigns: { id: number; name: string }[]; sent_today: number; daily_limit: number }
 
 type View = "drafts" | "queue" | "sent";
 
@@ -61,7 +61,7 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
             if (name?.trim()) act(async () => { const { id } = await api<{ id: number }>("/api/campaigns", { body: { name, copyFrom: c.id } }); location.href = `/campaigns/${id}`; });
           }}>Copy to new campaign</button>
           {c.status !== "archived" && (
-            <button className="danger" onClick={() => confirm("Archive this campaign? Unsent emails are cancelled and its Mailboxes are freed.") && act(() => api(`${url}/state`, { body: { action: "archive" } }))}>Archive</button>
+            <button className="danger" onClick={() => confirm("Archive this campaign? Its unsent first emails are cancelled. Follow-ups still go out.") && act(() => api(`${url}/state`, { body: { action: "archive" } }))}>Archive</button>
           )}
         </div>
       </div>
@@ -186,20 +186,20 @@ function MailboxPicker({ campaignId, selected, mailboxes, disabled, onChange, on
   return (
     <div className="panel">
       <h3>Mailboxes</h3>
-      <p className="muted small-text">Leads are split equally across the ticked Mailboxes. A Mailbox can be in one active campaign only.</p>
+      <p className="muted small-text">Leads are split equally across the ticked Mailboxes. A Mailbox can serve several campaigns; its Daily limit is shared across all of them.</p>
       {mailboxes.length === 0 && <p>No Mailboxes yet. <a href="/mailboxes">Connect one</a>.</p>}
       {mailboxes.map((m) => {
-        const elsewhere = m.campaign_id !== null && m.campaign_id !== campaignId;
+        const elsewhere = m.campaigns.filter((x) => x.id !== campaignId).map((x) => x.name);
         const on = selected.includes(m.id);
         return (
           <div key={m.id} className="row" style={{ margin: "6px 0" }}>
             <label className="inline">
-              <input type="checkbox" checked={on} disabled={disabled || elsewhere}
+              <input type="checkbox" checked={on} disabled={disabled}
                 onChange={() => onChange(on ? selected.filter((x) => x !== m.id) : [...selected, m.id])} />
               {m.email}
             </label>
             <Badge value={m.status} />
-            {elsewhere && <span className="muted small-text">in “{m.campaign_name}”</span>}
+            <span className="muted small-text">{m.sent_today}/{m.daily_limit} today{elsewhere.length ? ` · also in ${elsewhere.join(", ")}` : ""}</span>
             {on && m.status === "error" && (
               <>
                 <span className="small-text" style={{ color: "var(--bad)" }}>{m.last_error}</span>
@@ -244,12 +244,12 @@ function Scheduler({ campaignUrl, count, act, setErr }: { campaignUrl: string; c
   const now = useMemo(() => new Date(), []);
   const [start, setStart] = useState(toLocalInput(new Date(now.getTime() + 5 * 60_000)));
   const [end, setEnd] = useState(toLocalInput(new Date(now.getTime() + 4 * 3600_000)));
-  const [warnings, setWarnings] = useState<{ email: string; perDay: number; limit: number }[] | null>(null);
+  const [warnings, setWarnings] = useState<{ email: string; perDay: number; limit: number; others: number }[] | null>(null);
 
   async function go(force: boolean) {
     const body = { start: new Date(start).toISOString(), end: new Date(end).toISOString(), force };
     try {
-      const r = await api<{ applied: boolean; warnings: { email: string; perDay: number; limit: number }[] }>(`${campaignUrl}/schedule`, { body });
+      const r = await api<{ applied: boolean; warnings: { email: string; perDay: number; limit: number; others: number }[] }>(`${campaignUrl}/schedule`, { body });
       if (!r.applied) return setWarnings(r.warnings);
       setWarnings(null);
       await act(async () => {});
@@ -268,7 +268,7 @@ function Scheduler({ campaignUrl, count, act, setErr }: { campaignUrl: string; c
       <span className="muted small-text">Re-scheduling reshuffles every unsent email in this campaign.</span>
       {warnings && (
         <Modal title="High daily volume" onClose={() => setWarnings(null)}>
-          {warnings.map((w) => <p key={w.email}><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>, above its Daily limit of {w.limit}. The excess moves to the following days, so the campaign will finish after the period end.</p>)}
+          {warnings.map((w) => <p key={w.email}><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>{w.others ? ` (including ${w.others} already queued from other campaigns)` : ""}, above its Daily limit of {w.limit}. The excess moves to the following days, so the campaign will finish after the period end.</p>)}
           <div className="row"><button className="primary" onClick={() => go(true)}>Schedule anyway</button><button onClick={() => setWarnings(null)}>Change the period</button></div>
         </Modal>
       )}

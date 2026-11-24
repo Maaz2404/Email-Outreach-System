@@ -60,9 +60,10 @@ test("full send → follow-up → reply / OOO / bounce flow", async () => {
   const cid = createCampaign("Flow");
   setCampaignMailboxes(cid, [mb1, mb2]);
 
-  // a Mailbox can't join a second active campaign
+  // a Mailbox can serve several campaigns
   const other = createCampaign("Other");
-  assert.throws(() => setCampaignMailboxes(other, [mb1]), /already used/);
+  setCampaignMailboxes(other, [mb1]);
+  assert.deepEqual(campaignMailboxIds(other), [mb1]);
 
   // copy: the Drafting brief (incl. subjects) goes to the new Campaign; Mailboxes and status don't
   updateCampaign(cid, { method: "example", example_email: "Hi Sam", example_subject: "quick one Sam", subject_guide: "hey {first name}", model_emails: ["m1"] });

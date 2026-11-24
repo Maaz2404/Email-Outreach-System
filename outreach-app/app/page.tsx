@@ -12,7 +12,32 @@ const TRACK_SHORT: Record<string, string> = {
   "LI request sent": "LI sent", request_accepted: "LI accepted", replied_back: "LI replied",
   email_sent: "Emailed", followup_sent: "Followed up", email_reply: "Email reply",
 };
-const DETAIL_COLS = ["Company info", "Problems / signals", "Personalisation notes", "Fit reason", "Personal hook / common ground", "Email status", "Headcount", "Latest post", "Date added", "Sources"];
+type SortKey = "org" | "contact" | "email" | "fit" | "location" | "campaign" | "added" | `t:${string}`;
+type Sort = { key: SortKey; dir: "desc" | "asc" } | null;
+const FIT_RANK: Record<string, number> = { Hot: 3, Warm: 2, Cold: 1 };
+const isTrue = (v: string | undefined) => (v ?? "").toUpperCase() === "TRUE";
+const hasEmail = (v: string | undefined) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test((v ?? "").trim());
+/** Sheet dates are YYYY-MM-DD; anything unparseable sorts as missing. */
+const dateNum = (v: string | undefined) => { const t = Date.parse((v ?? "").trim()); return isNaN(t) ? null : t; };
+const STAGES: Record<string, string> = {
+  "": "Any stage", not_emailed: "Not emailed", emailed_no_reply: "Emailed, no reply", followed_up: "Followed up",
+  replied: "Replied (email)", li_sent: "LI request sent", li_accepted: "LI accepted", li_replied: "LI replied", untouched: "Not contacted at all",
+};
+function stageOk(stage: string, f: Record<string, string>): boolean {
+  switch (stage) {
+    case "not_emailed": return !isTrue(f.email_sent);
+    case "emailed_no_reply": return isTrue(f.email_sent) && !isTrue(f.email_reply);
+    case "followed_up": return isTrue(f.followup_sent);
+    case "replied": return isTrue(f.email_reply);
+    case "li_sent": return isTrue(f["LI request sent"]);
+    case "li_accepted": return isTrue(f.request_accepted);
+    case "li_replied": return isTrue(f.replied_back);
+    case "untouched": return !["LI request sent", "email_sent"].some((c) => isTrue(f[c]));
+    default: return true;
+  }
+}
+
+const DETAIL_COLS = ["Company info", "Problems / signals", "Personalisation notes", "Fit reason", "Personal hook / common ground", "Email status", "Headcount", "Latest post", "Posted last 30d", "Sources"];
 
 export default function LeadsPage() {
   const { data: tabsData, error: tabsError } = useData<{ tabs: { title: string }[] }>("/api/tabs");
@@ -23,8 +48,14 @@ export default function LeadsPage() {
   const [lastClicked, setLastClicked] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [q, setQ] = useState("");
-  const [hideEmailed, setHideEmailed] = useState(false);
   const [fit, setFit] = useState("");
+  const [stage, setStage] = useState("");
+  const [emailStatus, setEmailStatus] = useState("");
+  const [campaignF, setCampaignF] = useState("");
+  const [withEmail, setWithEmail] = useState(false);
+  const [posted30, setPosted30] = useState(false);
+  const [addedSince, setAddedSince] = useState("");
+  const [sort, setSort] = useState<Sort>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const [editing, setEditing] = useState<{ key: string; column: string; value: string } | null>(null);
@@ -45,16 +76,66 @@ export default function LeadsPage() {
     return () => window.removeEventListener("click", close);
   }, []);
 
+  const emailStatuses = useMemo(() => [...new Set((data?.leads ?? []).map((l) => (l.fields["Email status"] ?? "").trim()).filter(Boolean))].sort(), [data]);
+  const campaignNames = useMemo(() => [...new Set(Object.values(data?.app ?? {}).map((a) => a.campaign))].sort(), [data]);
+  const filtersOn = !!(q || fit || stage || emailStatus || campaignF || withEmail || posted30 || addedSince);
+  function clearAll() {
+    setQ(""); setFit(""); setStage(""); setEmailStatus(""); setCampaignF(""); setWithEmail(false); setPosted30(false); setAddedSince(""); setSort(null);
+  }
+
   const visible = useMemo(() => {
     if (!data) return [];
     const needle = q.trim().toLowerCase();
-    return data.leads.filter((l) => {
-      if (hideEmailed && l.fields.email_sent?.toUpperCase() === "TRUE") return false;
-      if (fit && l.fields.Fit !== fit) return false;
+    const since = addedSince ? Date.parse(addedSince) : null;
+    const rows = data.leads.filter((l) => {
+      const f = l.fields;
+      const app = data.app[l.key];
+      if (fit === "none" ? FIT_RANK[f.Fit] : fit && f.Fit !== fit) return false;
+      if (!stageOk(stage, f)) return false;
+      if (emailStatus && (f["Email status"] ?? "").trim() !== emailStatus) return false;
+      if (campaignF === "none" ? app : campaignF === "any" ? !app : campaignF && app?.campaign !== campaignF) return false;
+      if (withEmail && !hasEmail(f["Email (person)"])) return false;
+      if (posted30 && (f["Posted last 30d"] ?? "").trim().toLowerCase() !== "yes") return false;
+      if (since !== null) { const d = dateNum(f["Date added"]); if (d === null || d < since) return false; }
       if (!needle) return true;
-      return ["Organization", "Contact", "Email (person)", "Location", "Job title"].some((c) => (l.fields[c] ?? "").toLowerCase().includes(needle));
+      return ["Organization", "Contact", "Email (person)", "Location", "Job title", "Company info", "Problems / signals"].some((c) => (f[c] ?? "").toLowerCase().includes(needle));
     });
-  }, [data, q, hideEmailed, fit]);
+    if (!sort) return rows;
+    // blanks always sink to the bottom, whichever direction
+    const val = (l: Lead): string | number | null => {
+      const f = l.fields;
+      const k = sort.key;
+      if (k === "fit") return FIT_RANK[f.Fit] ?? null;
+      if (k === "added") return dateNum(f["Date added"]);
+      if (k === "campaign") return data.app[l.key]?.campaign ?? null;
+      if (k.startsWith("t:")) return isTrue(f[k.slice(2)]) ? 1 : 0;
+      const col = ({ org: "Organization", contact: "Contact", email: "Email (person)", location: "Location" } as Record<string, string>)[k];
+      const v = (f[col] ?? "").trim();
+      return v && !/^(not found|not checked)$/i.test(v) ? v.toLowerCase() : null;
+    };
+    const m = sort.dir === "asc" ? 1 : -1;
+    return rows
+      .map((l, i) => ({ l, i, v: val(l) }))
+      .sort((a, b) => {
+        if (a.v === null || b.v === null) return a.v === b.v ? a.i - b.i : a.v === null ? 1 : -1;
+        const c = typeof a.v === "number" && typeof b.v === "number" ? a.v - b.v : String(a.v).localeCompare(String(b.v));
+        return c * m || a.i - b.i;
+      })
+      .map((x) => x.l);
+  }, [data, q, fit, stage, emailStatus, campaignF, withEmail, posted30, addedSince, sort]);
+
+  /** Click cycles: descending, ascending, then back to sheet order. */
+  function cycleSort(key: SortKey) {
+    setSort((s) => (s?.key !== key ? { key, dir: "desc" } : s.dir === "desc" ? { key, dir: "asc" } : null));
+  }
+  const sortTh = (k: SortKey, label: React.ReactNode, title?: string) => {
+    const on = sort?.key === k;
+    return (
+      <th key={k} title={title ?? "Click to sort"} className="sortable" onClick={() => cycleSort(k)} aria-sort={on ? (sort!.dir === "asc" ? "ascending" : "descending") : "none"}>
+        {label}<span className="sort-arrow">{on ? (sort!.dir === "desc" ? " ▼" : " ▲") : ""}</span>
+      </th>
+    );
+  };
 
   function toggleRow(i: number, shift: boolean) {
     const next = new Set(selected);
@@ -110,11 +191,27 @@ export default function LeadsPage() {
       <ErrorBar error={tabsError || error || err} onClose={err ? () => setErr(null) : undefined} />
 
       <div className="row" style={{ marginBottom: 10 }}>
-        <input placeholder="Search org, contact, email, location…" value={q} onChange={(e) => setQ(e.target.value)} style={{ minWidth: 280 }} />
+        <input placeholder="Search org, contact, email, location, signals…" value={q} onChange={(e) => setQ(e.target.value)} style={{ minWidth: 260 }} />
         <select value={fit} onChange={(e) => setFit(e.target.value)} aria-label="Fit">
-          <option value="">Any fit</option><option>Hot</option><option>Warm</option><option>Cold</option>
+          <option value="">Any fit</option><option>Hot</option><option>Warm</option><option>Cold</option><option value="none">No fit set</option>
         </select>
-        <label className="inline"><input type="checkbox" checked={hideEmailed} onChange={(e) => setHideEmailed(e.target.checked)} /> Hide emailed</label>
+        <select value={stage} onChange={(e) => setStage(e.target.value)} aria-label="Stage">
+          {Object.entries(STAGES).map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+        </select>
+        <select value={emailStatus} onChange={(e) => setEmailStatus(e.target.value)} aria-label="Email status">
+          <option value="">Any email status</option>
+          {emailStatuses.map((s) => <option key={s}>{s}</option>)}
+        </select>
+        <select value={campaignF} onChange={(e) => setCampaignF(e.target.value)} aria-label="Campaign">
+          <option value="">Any campaign</option><option value="none">Not in a campaign</option><option value="any">In any campaign</option>
+          {campaignNames.map((c) => <option key={c} value={c}>In: {c}</option>)}
+        </select>
+        <label className="inline" title="Has a usable address in Email (person)"><input type="checkbox" checked={withEmail} onChange={(e) => setWithEmail(e.target.checked)} /> Has email</label>
+        <label className="inline"><input type="checkbox" checked={posted30} onChange={(e) => setPosted30(e.target.checked)} /> Posted last 30d</label>
+        <label className="inline small-text">Added since <input type="date" value={addedSince} onChange={(e) => setAddedSince(e.target.value)} /></label>
+        {(filtersOn || sort) && <button className="ghost small" onClick={clearAll}>Clear filters &amp; sort</button>}
+      </div>
+      <div className="row" style={{ marginBottom: 10 }}>
         <span className="grow" />
         <span className="muted">{visible.length} shown · {selected.size} selected</span>
         <button className="primary" disabled={selected.size === 0} onClick={() => setDraftOpen(true)}>Draft {selected.size || ""}</button>
@@ -129,8 +226,10 @@ export default function LeadsPage() {
                   <input type="checkbox" checked={allVisibleSelected} aria-label="Select all"
                     onChange={() => setSelected(allVisibleSelected ? new Set() : new Set(visible.map((l) => l.key)))} />
                 </th>
-                <th>Organization</th><th>Contact</th><th>Email</th><th>LinkedIn</th><th>Fit</th><th>Location</th><th>Campaign</th>
-                {tracking.map((t) => <th key={t} title={t}>{TRACK_SHORT[t] ?? t}</th>)}
+                {sortTh("org", "Organization")}{sortTh("contact", "Contact")}{sortTh("email", "Email")}<th>LinkedIn</th>
+                {sortTh("fit", "Fit", "Sort by Fit: Hot, Warm, Cold")}{sortTh("location", "Location")}
+                {sortTh("added", "Added", "Sort by Date added")}{sortTh("campaign", "Campaign")}
+                {tracking.map((t) => sortTh(`t:${t}`, TRACK_SHORT[t] ?? t, `${t}: click to sort ticked first`))}
               </tr>
             </thead>
             <tbody>
@@ -160,6 +259,7 @@ export default function LeadsPage() {
                       </td>
                       <td>{f.Fit && <span className={`badge ${f.Fit === "Hot" ? "good" : f.Fit === "Warm" ? "warn" : "muted"}`}>{f.Fit}</span>}</td>
                       <td className="small-text">{f.Location}</td>
+                      <td className="small-text muted">{f["Date added"]}</td>
                       <td className="small-text">{app ? <>{app.campaign} <Badge value={app.status} /></> : ""}</td>
                       {tracking.map((t) => (
                         <td key={t} className="check" onClick={(e) => e.stopPropagation()}>
@@ -171,7 +271,7 @@ export default function LeadsPage() {
                     {expanded === l.key && (
                       <tr className="details">
                         <td />
-                        <td colSpan={7 + tracking.length}>
+                        <td colSpan={8 + tracking.length}>
                           <dl>
                             {DETAIL_COLS.filter((c) => f[c]).map((c) => (
                               <Fragment key={c}><dt>{c}</dt><dd>{f[c]}</dd></Fragment>

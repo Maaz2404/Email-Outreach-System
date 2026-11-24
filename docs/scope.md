@@ -20,7 +20,7 @@ Agreed 2026-11-20. Replaces the makeshift outbox in `outreach/app/` (stdlib Pyth
 ## Mailboxes
 - v1: `maaz@synconnekt.com` (Hostinger Email) and `maazahmad2404@gmail.com` (free Gmail, needs 2-Step Verification for an app password; 500/day cap, keep cold volume low).
 - Credentials stored encrypted on the server.
-- A Mailbox belongs to at most one active Campaign.
+- A Mailbox can serve several Campaigns at once. Its Daily limit covers everything it sends, across all Campaigns and Follow-ups.
 
 ## Campaigns, drafting, sending
 1. Create a Campaign: name, one or more Mailboxes, Drafting brief.

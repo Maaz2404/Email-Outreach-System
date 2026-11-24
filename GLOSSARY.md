@@ -33,7 +33,7 @@ A generated, editable email for one Lead that has not yet been confirmed.
 _Avoid_: Template
 
 **Campaign**:
-A list of confirmed emails waiting to be sent at random intervals within a chosen period, from one or more chosen Mailboxes, plus the Drafting brief its Drafts were written from. A Mailbox belongs to at most one active Campaign.
+A list of confirmed emails waiting to be sent at random intervals within a chosen period, from one or more chosen Mailboxes, plus the Drafting brief its Drafts were written from. A Mailbox can serve several Campaigns at once; its Daily limit is shared across them.
 _Avoid_: Queue, batch, sequence
 
 **Follow-up**:
