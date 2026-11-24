@@ -2,7 +2,7 @@
 
 Single-user cold-email tool for the Lead Engine sheet. Scope: `../docs/scope.md`. Terms: `../GLOSSARY.md`. Hosting: `../docs/adr/0002-azure-for-students-vm.md`.
 
-**Flow:** Leads (live from the sheet) → select → **Draft** into a Campaign (free LLM + the Campaign's Drafting brief) → review → **Confirm** → **Schedule** (random intervals in a period, split equally across the Campaign's Mailboxes) → sent → replies picked up over IMAP, categorised, and ticked on the sheet. Unanswered first emails then enter the **Follow-ups** tab: a daily Line-up per Mailbox, drafted at 10:00 PKT, confirmed by you, sent in the same thread (ADR 0003). Every Mailbox has a **Daily limit** (default 30) with a **Follow-up share** (default 15).
+**Flow:** Leads (live from the sheet) → select → **Draft** into a Campaign (free LLM + the Campaign's Drafting brief) → review → **Confirm** → **Schedule** (random intervals in a period, split equally across the Campaign's Mailboxes) → sent → replies picked up over IMAP, categorised, and ticked on the sheet. Unanswered first emails then enter the **Follow-ups** tab: a daily Line-up per Mailbox, drafted at 10:00 PKT, confirmed by you, sent in the same thread (ADR 0003). Every Mailbox has a **Daily limit** (default 30, warns only), a **Follow-up share** (default 15) and an optional **Hard cap** that holds extra emails to the next day.
 
 **Stack:** Next.js 16 (UI, API, and the in-process scheduler started from `instrumentation.ts`), SQLite via `node:sqlite` (sending state only), nodemailer (SMTP) and imapflow (IMAP), Google Sheets API with a service account, and OpenAI-compatible free LLMs.
 
@@ -13,8 +13,8 @@ Single-user cold-email tool for the Lead Engine sheet. Scope: `../docs/scope.md`
 | `lib/sheets.ts`, `lib/sheetSchema.ts` | Sheet I/O. Columns are found by header name, and a Lead's identity is Website + Contact. |
 | `lib/sheetSync.ts` | Durable queue for checkbox writes. These are retried if Sheets is down. |
 | `lib/campaigns.ts` | Drafting, rejections, confirming, the equal split across Mailboxes, scheduling, manual follow-ups. |
-| `lib/sender.ts` | Sends due emails: one per Mailbox per 15 s tick. Covers retries, bounces and auth errors, and moves anything over the Daily limit to the next day. |
-| `lib/dailyLimit.ts`, `lib/schedule.ts` | Daily limit and Follow-up share per Mailbox, Pakistan-time days, the sending window (pure rules in `schedule.ts`). |
+| `lib/sender.ts` | Sends due emails: one per Mailbox per 15 s tick. Covers retries, bounces and auth errors, and moves anything over a Mailbox's Hard cap to the next day. |
+| `lib/dailyLimit.ts`, `lib/schedule.ts` | Daily limit (warning), Hard cap and Follow-up share per Mailbox, Pakistan-time days, the sending window (pure rules in `schedule.ts`). |
 | `lib/replies.ts`, `lib/inboundDetect.ts` | IMAP inbound: Replies, bounces, out-of-office, same-domain flags. |
 | `lib/followups.ts` | Follow-up module: Line-up (eligibility, Fit order, manual moves, removal), daily preparation, confirmation into the sending window, expiry. |
 | `lib/settings.ts` | Follow-up prompt and sending window (SQLite `settings`). |

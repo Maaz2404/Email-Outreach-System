@@ -287,6 +287,7 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
 
   const effectiveStart = new Date(Math.max(start.getTime(), Date.now()));
   const limitOf = (m: number) => get<{ daily_limit: number }>("SELECT daily_limit FROM mailboxes WHERE id = ?", m)?.daily_limit ?? 30;
+  const capOf = (m: number) => get<{ hard_cap: number | null }>("SELECT hard_cap FROM mailboxes WHERE id = ?", m)?.hard_cap ?? null;
   // the Daily limit is per Mailbox, so emails other Campaigns already have queued on it in this period count too
   const fromOthers = (m: number) => get<{ n: number }>(
     `SELECT COUNT(*) AS n FROM emails WHERE mailbox_id = ? AND campaign_id != ? AND kind = 'first'
@@ -297,6 +298,7 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length + others.get(m)!])), effectiveStart, end, limitOf).map((w) => ({
     ...w,
     others: others.get(w.mailboxId) ?? 0,
+    hardCap: capOf(w.mailboxId),
     email: get<{ email: string }>("SELECT email FROM mailboxes WHERE id = ?", w.mailboxId)?.email ?? String(w.mailboxId),
   }));
   if (warnings.length && !force) return { applied: false, warnings, count: pending.length };

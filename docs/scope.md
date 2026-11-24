@@ -29,16 +29,16 @@ Agreed 2026-11-20. Replaces the makeshift outbox in `outreach/app/` (stdlib Pyth
    - Either method takes optional **Model emails** (past emails that performed well).
 2. Select Leads in the table → **Draft** (button or right-click). Auto-rejected, with a reason list: no valid address in F (blank / `Not found`), `email_sent` already TRUE, on the Suppression list, already in a Campaign.
 3. Review / edit / regenerate each Draft; **Confirm** one or all.
-4. Set a send **period** (start + end). Leads are split **equally** across the Campaign's Mailboxes; each Mailbox's share is sent at **random intervals** inside the period. No timezone or working-hours logic. Warns when a Mailbox would average more than its Daily limit; the sender then moves the excess to the next days, so a Campaign can finish after its period end.
+4. Set a send **period** (start + end). Leads are split **equally** across the Campaign's Mailboxes; each Mailbox's share is sent at **random intervals** inside the period. No timezone or working-hours logic. Warns when a Mailbox would average more than its Daily limit, counting what other Campaigns already have queued on it. Without a Hard cap it sends anyway; with one, the excess moves to the next days, so a Campaign can finish after its period end.
 5. On send: tick `email_sent`.
 - Retries: only for connection / temporary (4xx) failures — 2 retries (5 min, 30 min), then `failed`. Bounces and permanent (5xx) errors are never retried.
 - A Mailbox that starts failing pauses only its own emails and shows a warning with a "reassign to other Mailboxes" action; nothing is moved silently.
 - Several Campaigns may run at once (they cannot share a Mailbox).
 
 ## Daily limit
-- Per Mailbox, per Pakistan-time day: **Daily limit** (default 30, first emails + Follow-ups from every Campaign) and **Follow-up share** (default 15). Both editable on the Mailboxes page.
-- Follow-ups never exceed the share. First emails get the rest, minus slots held by confirmed Follow-ups still due today.
-- Anything over (including manual Follow-ups) moves to the next day: first emails anywhere in the day, Follow-ups into the sending window.
+- Per Mailbox, per Pakistan-time day: **Daily limit** (default 30, first emails + Follow-ups from every Campaign), **Follow-up share** (default 15) and an optional **Hard cap** (blank by default). All editable on the Mailboxes page.
+- The Daily limit only warns: a banner on every page, and red on the Mailboxes page, when a Mailbox's sent + queued emails for today go above it, plus the warning at scheduling.
+- With a Hard cap: Follow-ups never exceed the share, first emails get the rest of the cap minus slots held by confirmed Follow-ups still due today, and anything over (including manual Follow-ups) moves to the next day: first emails anywhere in the day, Follow-ups into the sending window.
 
 ## Follow-ups (ADR 0003)
 - A separate **Follow-up module**, not Campaign steps. One Follow-up per Lead, as a reply in the original thread from the original Mailbox; ticks `followup_sent`.

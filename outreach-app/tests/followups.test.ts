@@ -54,7 +54,7 @@ async function draftsSettled() {
 }
 
 test("Follow-up module: Line-up → prepare → confirm → send in thread, with the Daily limit", async () => {
-  const mb = createMailbox({ email: "maaz@synconnekt.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1, followup_share: 2 });
+  const mb = createMailbox({ email: "maaz@synconnekt.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1, followup_share: 2, hard_cap: 30 });
   const cid = createCampaign("FU");
   setCampaignMailboxes(cid, [mb]);
 
@@ -120,7 +120,7 @@ test("Follow-up module: Line-up → prepare → confirm → send in thread, with
   assert.equal(msg.subject, "Re: quick one");
   assert.ok(all<{ updates: string }>("SELECT updates FROM sheet_writes").some((w) => w.updates.includes("followup_sent")));
 
-  // Daily limit: share (2) used → a third Follow-up today moves to tomorrow's window
+  // Hard cap set: share (2) used → a third Follow-up today moves to tomorrow's window
   const mf = manualFollowup(a, "hand-typed bump");
   await sendDue();
   const deferred = get<{ status: string; scheduled_at: string; deferrals: number }>("SELECT * FROM emails WHERE id = ?", mf)!;
@@ -128,8 +128,8 @@ test("Follow-up module: Line-up → prepare → confirm → send in thread, with
   assert.equal(deferred.deferrals, 1);
   assert.ok(new Date(deferred.scheduled_at).getTime() > Date.now() + 3_600_000);
 
-  // first emails: Daily limit 2 already reached today → a due first email moves to tomorrow
-  updateMailbox(mb, { daily_limit: 2, followup_share: 2 });
+  // first emails: Hard cap 2 already reached today → a due first email moves to tomorrow
+  updateMailbox(mb, { daily_limit: 2, followup_share: 2, hard_cap: 2 });
   const cid2 = createCampaign("Second");
   setCampaignMailboxes(cid2, [mb]);
   run("UPDATE campaigns SET status = 'running' WHERE id = ?", cid2);
@@ -141,6 +141,17 @@ test("Follow-up module: Line-up → prepare → confirm → send in thread, with
   await sendDue();
   assert.equal(get<{ deferrals: number }>("SELECT deferrals FROM emails WHERE id = ?", first)!.deferrals, 1);
   assert.throws(() => updateMailbox(mb, { daily_limit: 10, followup_share: 11 }), /Follow-up share/);
+  assert.throws(() => updateMailbox(mb, { hard_cap: 0 }), /Hard cap/);
+
+  // no Hard cap: over the Daily limit it still sends (the limit only warns)
+  updateMailbox(mb, { hard_cap: null });
+  run("UPDATE emails SET scheduled_at = ? WHERE id = ?", ago(0.01), first);
+  await sendDue();
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", first)!.status, "sent");
+  const { overDailyLimit } = await import("../lib/dailyLimit.ts");
+  const over = overDailyLimit(all("SELECT id, email, daily_limit, hard_cap FROM mailboxes WHERE id = ?", mb), new Date());
+  assert.equal(over.length, 1);
+  assert.ok(over[0].planned > over[0].limit);
 });
 
 test("removal, restore, expiry and the daily 10:00 run", async () => {

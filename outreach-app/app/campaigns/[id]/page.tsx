@@ -244,12 +244,12 @@ function Scheduler({ campaignUrl, count, act, setErr }: { campaignUrl: string; c
   const now = useMemo(() => new Date(), []);
   const [start, setStart] = useState(toLocalInput(new Date(now.getTime() + 5 * 60_000)));
   const [end, setEnd] = useState(toLocalInput(new Date(now.getTime() + 4 * 3600_000)));
-  const [warnings, setWarnings] = useState<{ email: string; perDay: number; limit: number; others: number }[] | null>(null);
+  const [warnings, setWarnings] = useState<{ email: string; perDay: number; limit: number; others: number; hardCap: number | null }[] | null>(null);
 
   async function go(force: boolean) {
     const body = { start: new Date(start).toISOString(), end: new Date(end).toISOString(), force };
     try {
-      const r = await api<{ applied: boolean; warnings: { email: string; perDay: number; limit: number; others: number }[] }>(`${campaignUrl}/schedule`, { body });
+      const r = await api<{ applied: boolean; warnings: { email: string; perDay: number; limit: number; others: number; hardCap: number | null }[] }>(`${campaignUrl}/schedule`, { body });
       if (!r.applied) return setWarnings(r.warnings);
       setWarnings(null);
       await act(async () => {});
@@ -268,7 +268,9 @@ function Scheduler({ campaignUrl, count, act, setErr }: { campaignUrl: string; c
       <span className="muted small-text">Re-scheduling reshuffles every unsent email in this campaign.</span>
       {warnings && (
         <Modal title="High daily volume" onClose={() => setWarnings(null)}>
-          {warnings.map((w) => <p key={w.email}><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>{w.others ? ` (including ${w.others} already queued from other campaigns)` : ""}, above its Daily limit of {w.limit}. The excess moves to the following days, so the campaign will finish after the period end.</p>)}
+          {warnings.map((w) => <p key={w.email}><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>{w.others ? ` (including ${w.others} already queued from other campaigns)` : ""}, above its Daily limit of {w.limit}. {w.hardCap && w.perDay > w.hardCap
+                ? <>Its Hard cap is {w.hardCap}, so anything past that moves to the following days and the campaign will finish after the period end.</>
+                : <>{w.hardCap ? `Its Hard cap of ${w.hardCap} is above that` : "It has no Hard cap"}, so it will send that many. Extend the period or add Mailboxes to stay under.</>}</p>)}
           <div className="row"><button className="primary" onClick={() => go(true)}>Schedule anyway</button><button onClick={() => setWarnings(null)}>Change the period</button></div>
         </Modal>
       )}

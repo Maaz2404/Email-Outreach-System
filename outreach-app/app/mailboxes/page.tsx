@@ -7,11 +7,11 @@ interface Mailbox {
   id: number; label: string; email: string; display_name: string; smtp_host: string; smtp_port: number; smtp_secure: number;
   imap_host: string; imap_port: number; username: string; save_to_sent: number; status: string; last_error: string | null;
   imap_last_poll: string | null; campaigns: { id: number; name: string }[];
-  daily_limit: number; followup_share: number; sent_today: number; followups_sent_today: number;
+  daily_limit: number; followup_share: number; hard_cap: number | null; sent_today: number; followups_sent_today: number; planned_today: number;
 }
 type Preset = { smtp_host: string; smtp_port: number; smtp_secure: number; imap_host: string; imap_port: number; save_to_sent: number };
 
-const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", save_to_sent: 0, daily_limit: 30, followup_share: 15 };
+const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", save_to_sent: 0, daily_limit: 30, followup_share: 15, hard_cap: null as number | null };
 
 export default function MailboxesPage() {
   const { data, error, reload } = useData<{ mailboxes: Mailbox[]; presets: Record<string, Preset> }>("/api/mailboxes");
@@ -71,7 +71,7 @@ export default function MailboxesPage() {
       </div>
       <ErrorBar error={error || err} onClose={() => setErr(null)} />
       <table>
-        <thead><tr><th>Mailbox</th><th>Status</th><th>Servers</th><th>Campaign</th><th>Today / Daily limit</th><th>Last inbox check</th><th /></tr></thead>
+        <thead><tr><th>Mailbox</th><th>Status</th><th>Servers</th><th>Campaign</th><th>Today (sent · queued) / Daily limit</th><th>Hard cap</th><th>Last inbox check</th><th /></tr></thead>
         <tbody>
           {data?.mailboxes.map((m) => (
             <tr key={m.id}>
@@ -79,7 +79,14 @@ export default function MailboxesPage() {
               <td><Badge value={m.status} />{m.last_error && <div className="small-text" style={{ color: "var(--bad)" }}>{m.last_error}</div>}{testResult[m.id] && <div className="small-text muted">{testResult[m.id]}</div>}</td>
               <td className="small-text muted">{m.smtp_host}:{m.smtp_port} · {m.imap_host}:{m.imap_port}{m.save_to_sent ? " · copies to Sent" : ""}</td>
               <td className="small-text">{m.campaigns.length ? m.campaigns.map((c) => c.name).join(", ") : <span className="muted">none</span>}</td>
-              <td className="small-text">{m.sent_today}/{m.daily_limit}<div className="muted">Follow-ups {m.followups_sent_today}/{m.followup_share}</div></td>
+              <td className="small-text">
+                <span style={m.planned_today > m.daily_limit ? { color: "var(--bad)", fontWeight: 600 } : undefined}
+                  title={m.planned_today > m.daily_limit ? "Above the Daily limit: still sends unless a Hard cap is set" : undefined}>
+                  {m.sent_today} · {m.planned_today - m.sent_today} / {m.daily_limit}{m.planned_today > m.daily_limit ? " ⚠" : ""}
+                </span>
+                <div className="muted">Follow-ups {m.followups_sent_today}/{m.followup_share}</div>
+              </td>
+              <td className="small-text">{m.hard_cap ?? <span className="muted">none</span>}</td>
               <td className="small-text">{fmtDate(m.imap_last_poll)}</td>
               <td className="row">
                 <button className="small" disabled={testing === m.id} onClick={() => test(m.id)}>{testing === m.id ? "Testing…" : m.status === "error" ? "Test & re-enable" : "Test"}</button>
@@ -88,7 +95,7 @@ export default function MailboxesPage() {
               </td>
             </tr>
           ))}
-          {data?.mailboxes.length === 0 && <tr><td colSpan={7} className="muted">No Mailboxes yet.</td></tr>}
+          {data?.mailboxes.length === 0 && <tr><td colSpan={8} className="muted">No Mailboxes yet.</td></tr>}
         </tbody>
       </table>
       <p className="muted small-text">Gmail: turn on 2-Step Verification, then create an app password at myaccount.google.com/apppasswords. Hostinger: use the mailbox password. Passwords are stored encrypted.</p>
@@ -115,8 +122,9 @@ export default function MailboxesPage() {
             </div>
             <div><label>IMAP host</label><input value={f.imap_host} onChange={(e) => set({ imap_host: e.target.value })} style={{ width: "100%" }} /></div>
             <div><label>IMAP port</label><input type="number" value={f.imap_port} onChange={(e) => set({ imap_port: Number(e.target.value) })} style={{ width: 90 }} /></div>
-            <div><label>Daily limit (emails per Pakistan day, first emails + Follow-ups)</label><input type="number" min={1} value={f.daily_limit} onChange={(e) => set({ daily_limit: Number(e.target.value) })} style={{ width: 90 }} /></div>
-            <div><label>Follow-up share (most Follow-ups per day; first emails get the rest)</label><input type="number" min={0} value={f.followup_share} onChange={(e) => set({ followup_share: Number(e.target.value) })} style={{ width: 90 }} /></div>
+            <div><label>Daily limit (warning only: you get warned above this many emails per Pakistan day, first emails + Follow-ups)</label><input type="number" min={1} value={f.daily_limit} onChange={(e) => set({ daily_limit: Number(e.target.value) })} style={{ width: 90 }} /></div>
+            <div><label>Hard cap (optional: never send more than this per day; extras move to tomorrow. Blank = no cap)</label><input type="number" min={1} value={f.hard_cap ?? ""} placeholder="none" onChange={(e) => set({ hard_cap: e.target.value === "" ? null : Number(e.target.value) })} style={{ width: 90 }} /></div>
+            <div><label>Follow-up share (Follow-ups drafted per day; with a Hard cap, also the most sent per day)</label><input type="number" min={0} value={f.followup_share} onChange={(e) => set({ followup_share: Number(e.target.value) })} style={{ width: 90 }} /></div>
           </div>
           <label className="inline" style={{ marginTop: 10 }}>
             <input type="checkbox" checked={Boolean(f.save_to_sent)} onChange={(e) => set({ save_to_sent: e.target.checked ? 1 : 0 })} />

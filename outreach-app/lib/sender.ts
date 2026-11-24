@@ -75,12 +75,13 @@ export async function sendEmail(e: EmailRow): Promise<"sent" | "retry" | "failed
 }
 
 /**
- * One due email per healthy Mailbox per tick keeps spacing honest. An email the Mailbox's Daily
- * limit can't take today moves to tomorrow (ADR 0003) and the next due one is tried instead.
+ * One due email per healthy Mailbox per tick keeps spacing honest. Going over the Daily limit
+ * only warns; an email the Mailbox's Hard cap (if set) can't take today moves to tomorrow and the
+ * next due one is tried instead.
  */
 export async function sendDue(now: Date = new Date()): Promise<void> {
-  const due = all<EmailRow & { daily_limit: number; followup_share: number }>(
-    `SELECT e.*, m.daily_limit, m.followup_share FROM emails e
+  const due = all<EmailRow & { hard_cap: number | null; followup_share: number }>(
+    `SELECT e.*, m.hard_cap, m.followup_share FROM emails e
      JOIN campaigns c ON c.id = e.campaign_id
      JOIN mailboxes m ON m.id = e.mailbox_id
      WHERE e.status = 'scheduled' AND e.scheduled_at <= ? AND m.status = 'ok'
@@ -91,12 +92,12 @@ export async function sendDue(now: Date = new Date()): Promise<void> {
   const seen = new Set<number>();
   for (const e of due) {
     if (seen.has(e.mailbox_id!)) continue;
-    if (!maySend(e.kind, { id: e.mailbox_id!, daily_limit: e.daily_limit, followup_share: e.followup_share }, now)) {
+    if (!maySend(e.kind, { id: e.mailbox_id!, hard_cap: e.hard_cap, followup_share: e.followup_share }, now)) {
       run(
         "UPDATE emails SET scheduled_at = ?, deferrals = deferrals + 1 WHERE id = ? AND status = 'scheduled'",
         deferredTime(e.kind, now).toISOString(), e.id,
       );
-      console.log(`[send] #${e.id} ${e.to_addr}: daily limit reached, moved to tomorrow`);
+      console.log(`[send] #${e.id} ${e.to_addr}: hard cap reached, moved to tomorrow`);
       continue;
     }
     seen.add(e.mailbox_id!);

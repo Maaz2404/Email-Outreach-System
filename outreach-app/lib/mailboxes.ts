@@ -10,7 +10,7 @@ export const PRESETS = {
 } as const;
 
 export type PublicMailbox = Omit<MailboxRow, "password_enc"> & {
-  campaigns: { id: number; name: string }[]; sent_today: number; followups_sent_today: number;
+  campaigns: { id: number; name: string }[]; sent_today: number; followups_sent_today: number; planned_today: number;
 };
 
 export function listMailboxes(): PublicMailbox[] {
@@ -22,7 +22,7 @@ export function listMailboxes(): PublicMailbox[] {
      ORDER BY m.id`,
   ).map(({ password_enc: _, campaigns_json, ...rest }) => {
     const u = dayUsage(rest.id, new Date());
-    return { ...rest, campaigns: JSON.parse(campaigns_json || "[]"), sent_today: u.total, followups_sent_today: u.followups };
+    return { ...rest, campaigns: JSON.parse(campaigns_json || "[]"), sent_today: u.total, followups_sent_today: u.followups, planned_today: u.plannedToday };
   });
 }
 
@@ -44,15 +44,19 @@ export interface MailboxInput {
   save_to_sent?: boolean | number;
   daily_limit?: number;
   followup_share?: number;
+  hard_cap?: number | string | null;
 }
 
-/** Daily limit 1-500; the Follow-up share can't exceed it. */
-function limits(i: MailboxInput, current = { daily_limit: 30, followup_share: 15 }): { daily_limit: number; followup_share: number } {
+/** Daily limit (warning level) 1-500; Follow-up share up to it; Hard cap blank (none) or 1-500. */
+function limits(i: MailboxInput, current: { daily_limit: number; followup_share: number; hard_cap: number | null } = { daily_limit: 30, followup_share: 15, hard_cap: null }) {
   const daily_limit = Number(i.daily_limit ?? current.daily_limit);
   const followup_share = Number(i.followup_share ?? current.followup_share);
+  const rawCap = i.hard_cap === undefined ? current.hard_cap : i.hard_cap;
+  const hard_cap = rawCap === null || rawCap === "" ? null : Number(rawCap);
   if (!Number.isInteger(daily_limit) || daily_limit < 1 || daily_limit > 500) throw new Error("Daily limit must be a whole number from 1 to 500");
   if (!Number.isInteger(followup_share) || followup_share < 0 || followup_share > daily_limit) throw new Error("Follow-up share must be from 0 up to the Daily limit");
-  return { daily_limit, followup_share };
+  if (hard_cap !== null && (!Number.isInteger(hard_cap) || hard_cap < 1 || hard_cap > 500)) throw new Error("Hard cap must be blank (no cap) or a whole number from 1 to 500");
+  return { daily_limit, followup_share, hard_cap };
 }
 
 export function createMailbox(i: MailboxInput): number {
@@ -62,11 +66,11 @@ export function createMailbox(i: MailboxInput): number {
   for (const f of ["smtp_host", "imap_host"] as const) if (!i[f]) throw new Error(`${f} is required`);
   const l = limits(i);
   return run(
-    `INSERT INTO mailboxes (label, email, display_name, smtp_host, smtp_port, smtp_secure, imap_host, imap_port, username, password_enc, save_to_sent, daily_limit, followup_share)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO mailboxes (label, email, display_name, smtp_host, smtp_port, smtp_secure, imap_host, imap_port, username, password_enc, save_to_sent, daily_limit, followup_share, hard_cap)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     i.label || email, email, i.display_name || "Maaz Ahmad", i.smtp_host!, Number(i.smtp_port ?? 465), i.smtp_secure === false || i.smtp_secure === 0 ? 0 : 1,
     i.imap_host!, Number(i.imap_port ?? 993), i.username || email, encrypt(i.password), i.save_to_sent ? 1 : 0,
-    l.daily_limit, l.followup_share,
+    l.daily_limit, l.followup_share, l.hard_cap,
   ).lastInsertRowid;
 }
 
@@ -87,8 +91,8 @@ export function updateMailbox(id: number, i: MailboxInput): void {
     ...limits(i, mb),
   };
   run(
-    `UPDATE mailboxes SET label=?, display_name=?, smtp_host=?, smtp_port=?, smtp_secure=?, imap_host=?, imap_port=?, username=?, password_enc=?, save_to_sent=?, daily_limit=?, followup_share=? WHERE id=?`,
-    next.label, next.display_name, next.smtp_host, next.smtp_port, next.smtp_secure, next.imap_host, next.imap_port, next.username, next.password_enc, next.save_to_sent, next.daily_limit, next.followup_share, id,
+    `UPDATE mailboxes SET label=?, display_name=?, smtp_host=?, smtp_port=?, smtp_secure=?, imap_host=?, imap_port=?, username=?, password_enc=?, save_to_sent=?, daily_limit=?, followup_share=?, hard_cap=? WHERE id=?`,
+    next.label, next.display_name, next.smtp_host, next.smtp_port, next.smtp_secure, next.imap_host, next.imap_port, next.username, next.password_enc, next.save_to_sent, next.daily_limit, next.followup_share, next.hard_cap, id,
   );
 }
 

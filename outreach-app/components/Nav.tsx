@@ -19,6 +19,7 @@ interface Health {
   scheduler: { lastTick: string | null; lastError: string | null } | null;
   appSecret: boolean;
   mailboxErrors: { email: string; last_error: string }[];
+  overDailyLimit?: { email: string; planned: number; limit: number; hardCap: number | null }[];
 }
 
 export default function Nav() {
@@ -33,6 +34,9 @@ export default function Nav() {
     if (!h.scheduler) problems.push("Background scheduler is not running");
     else if (h.scheduler.lastError) problems.push(`Scheduler: ${h.scheduler.lastError}`);
     for (const m of h.mailboxErrors) problems.push(`${m.email}: ${m.last_error}`);
+    for (const m of h.overDailyLimit ?? [])
+      problems.push(`${m.email}: ${m.planned} emails sent or queued today, above its Daily limit of ${m.limit}` +
+        (m.hardCap ? ` (anything past its Hard cap of ${m.hardCap} moves to tomorrow)` : `. They will still send (no Hard cap set)`));
   }
   return (
     <>

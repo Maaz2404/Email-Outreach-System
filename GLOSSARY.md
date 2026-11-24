@@ -41,11 +41,15 @@ The one later email to a Lead who has not replied to a first email, sent as a re
 _Avoid_: Bump, step, sequence
 
 **Daily limit**:
-The most emails one Mailbox may send in one Pakistan-time day, counting first emails and Follow-ups from every Campaign. Emails that would exceed it wait for the next day.
-_Avoid_: Quota, cap, throttle
+The number of emails per Pakistan-time day, per Mailbox, above which the app warns, counting first emails and Follow-ups from every Campaign. It only warns: emails above it still send unless a Hard cap holds them.
+_Avoid_: Quota, throttle
+
+**Hard cap**:
+An optional per-Mailbox maximum per Pakistan-time day. Emails that would go past it wait for the next day. Blank means no cap.
+_Avoid_: Limit (that is the Daily limit)
 
 **Follow-up share**:
-The part of a Mailbox's Daily limit that Follow-ups may use each day. First emails may use whatever the Follow-ups leave unused.
+How many Follow-ups a Mailbox gets drafted each day. When a Hard cap is set, it is also the most Follow-ups sent per day, and first emails get the rest of the cap.
 _Avoid_: Split, reserve
 
 **Follow-up module**:
