@@ -232,6 +232,30 @@ export function discardEmail(emailId: number): void {
   run("DELETE FROM emails WHERE id = ?", emailId);
 }
 
+/** Discard every Draft of a Campaign (including ones still being written). Returns how many. */
+export function discardAllDrafts(campaignId: number): number {
+  getCampaign(campaignId);
+  return run("DELETE FROM emails WHERE campaign_id = ? AND status IN ('draft','generating')", campaignId).changes;
+}
+
+/**
+ * App side of deleting Leads from the sheet: unsent emails for them are cancelled and pending sheet
+ * ticks dropped. Sent history stays, so stats and Reply matching keep working.
+ */
+export function forgetLeads(tab: string, keys: string[]): number {
+  let cancelled = 0;
+  tx(() => {
+    for (const k of keys) {
+      cancelled += run(
+        "UPDATE emails SET status = 'cancelled', last_error = 'Lead deleted from the sheet' WHERE lead_tab = ? AND lead_key = ? AND status IN ('draft','generating','confirmed','scheduled','failed')",
+        tab, k,
+      ).changes;
+      run("DELETE FROM sheet_writes WHERE lead_tab = ? AND lead_key = ?", tab, k);
+    }
+  });
+  return cancelled;
+}
+
 /** Retry a failed email: back to confirmed, ready to be scheduled again. */
 export function retryFailed(emailId: number): void {
   run("UPDATE emails SET status = 'confirmed', attempts = 0, last_error = NULL, scheduled_at = NULL WHERE id = ? AND status = 'failed'", emailId);

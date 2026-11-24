@@ -86,6 +86,8 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
           <div className="row" style={{ marginBottom: 10 }}>
             <span className="muted">Add Drafts from the Leads page (select → Draft). Review, then confirm.</span>
             <span className="grow" />
+            <button className="danger" disabled={drafts.length === 0}
+              onClick={() => confirm(`Discard all ${drafts.length} Drafts in this campaign? This can't be undone.`) && act(() => api(`${url}/drafts`, { method: "DELETE" }))}>Discard all</button>
             <button className="primary" disabled={!drafts.some((d) => d.status === "draft" && d.body)}
               onClick={() => act(() => api(`${url}/confirm`, { body: {} }))}>Confirm all</button>
           </div>

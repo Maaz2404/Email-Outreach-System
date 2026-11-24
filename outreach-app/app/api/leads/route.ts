@@ -1,5 +1,6 @@
 import { handle, body } from "@/lib/http.ts";
-import { readLeadList, writeLeadFields } from "@/lib/sheets.ts";
+import { deleteLeads, readLeadList, writeLeadFields } from "@/lib/sheets.ts";
+import { forgetLeads } from "@/lib/campaigns.ts";
 import { EDITABLE_COLUMNS, TRACKING_COLUMNS, COL } from "@/lib/sheetSchema.ts";
 import { all } from "@/lib/db.ts";
 import { isValidEmail } from "@/lib/leadIdentity.ts";
@@ -32,4 +33,17 @@ export const PATCH = handle(async (req: Request) => {
     throw new Error("LinkedIn must be a linkedin.com/in/ URL or Not found");
   const row = await writeLeadFields(b.tab, b.key, b.row ?? null, { [b.column]: value });
   return { ok: true, row };
+});
+
+/** DELETE {tab, keys}: remove the rows from the sheet (copied to "Deleted leads" first). */
+export const DELETE = handle(async (req: Request) => {
+  const b = await body<{ tab: string; keys: string[] }>(req);
+  if (!b.tab || !Array.isArray(b.keys) || b.keys.length === 0) throw new Error("tab and keys are required");
+  const keys = b.keys.map(String);
+  if (all<{ n: number }>(
+    `SELECT 1 AS n FROM emails WHERE lead_tab = ? AND status = 'sending' AND lead_key IN (${keys.map(() => "?").join(",")})`, b.tab, ...keys,
+  ).length) throw new Error("One of these Leads is being sent to right now; try again in a minute.");
+  const r = await deleteLeads(b.tab, keys);
+  const cancelled = forgetLeads(b.tab, keys);
+  return { ...r, cancelled };
 });

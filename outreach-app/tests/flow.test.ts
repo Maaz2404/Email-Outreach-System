@@ -16,7 +16,7 @@ delete process.env.SHEET_ID;
 
 const { all, get, run } = await import("../lib/db.ts");
 const { createMailbox } = await import("../lib/mailboxes.ts");
-const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup, updateCampaign, getCampaign, campaignMailboxIds } = await import("../lib/campaigns.ts");
+const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup, updateCampaign, getCampaign, campaignMailboxIds, discardAllDrafts, forgetLeads } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
 const { processInbound } = await import("../lib/replies.ts");
 const { isSuppressed } = await import("../lib/suppression.ts");
@@ -144,4 +144,20 @@ test("full send → follow-up → reply / OOO / bounce flow", async () => {
   // mail from our own Mailboxes is ignored
   await processInbound(mbRow, await raw(`From: maaz@gmail.test\nTo: maaz@synconnekt.test\nSubject: test\nMessage-ID: <own@x>\n\nhi`), 6, own);
   assert.equal(get("SELECT 1 FROM replies WHERE message_id = '<own@x>'"), undefined);
+});
+
+test("Discard all drafts, and forgetting deleted Leads", () => {
+  const cid = createCampaign("Discard");
+  seedEmail(cid, "d1@lead.test", "lead.test|d1");
+  seedEmail(cid, "d2@lead.test", "lead.test|d2");
+  const kept = seedEmail(cid, "d3@lead.test", "lead.test|d3");
+  run("UPDATE emails SET status = 'confirmed' WHERE id = ?", kept);
+  assert.equal(discardAllDrafts(cid), 2);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) AS n FROM emails WHERE campaign_id = ?", cid)!.n, 1, "confirmed ones stay");
+
+  // deleting a Lead from the sheet cancels its unsent emails and drops pending sheet ticks
+  run("INSERT INTO sheet_writes (lead_tab, lead_key, lead_row, updates) VALUES ('Gulf Marketplaces', 'lead.test|d3', 5, '{}')");
+  assert.equal(forgetLeads("Gulf Marketplaces", ["lead.test|d3"]), 1);
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", kept)!.status, "cancelled");
+  assert.equal(get("SELECT 1 FROM sheet_writes WHERE lead_key = 'lead.test|d3'"), undefined);
 });

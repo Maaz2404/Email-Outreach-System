@@ -162,6 +162,29 @@ export default function LeadsPage() {
     }
   }
 
+  const [deleting, setDeleting] = useState(false);
+  async function deleteSelected() {
+    if (!data || selected.size === 0) return;
+    const leads = data.leads.filter((l) => selected.has(l.key));
+    const emailed = leads.filter((l) => isTrue(l.fields.email_sent) || data.app[l.key]).length;
+    const names = leads.slice(0, 5).map((l) => `${l.fields.Contact || "?"} (${l.fields.Organization || "?"})`).join(", ");
+    const msg = `Delete ${leads.length} Lead${leads.length === 1 ? "" : "s"} from the "${tab}" tab of the Google Sheet?\n\n${names}${leads.length > 5 ? ", …" : ""}\n\n` +
+      `The rows are copied to the "Deleted leads" tab first, so you can restore them by hand.` +
+      (emailed ? `\n${emailed} of them are emailed or in a campaign: their unsent emails are cancelled; sent history stays.` : "");
+    if (!confirm(msg)) return;
+    setDeleting(true);
+    try {
+      const r = await api<{ deleted: number; missing: string[]; cancelled: number }>("/api/leads", { method: "DELETE", body: { tab, keys: [...selected] } });
+      setSelected(new Set());
+      await reload(`/api/leads?tab=${encodeURIComponent(tab)}&refresh=1`);
+      if (r.missing.length) setErr(`${r.deleted} deleted; ${r.missing.length} were no longer in the sheet.`);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   async function newList() {
     const title = prompt("Name of the new Lead list (a new tab with the standard header):");
     if (!title) return;
@@ -214,6 +237,7 @@ export default function LeadsPage() {
       <div className="row" style={{ marginBottom: 10 }}>
         <span className="grow" />
         <span className="muted">{visible.length} shown · {selected.size} selected</span>
+        <button className="danger" disabled={selected.size === 0 || deleting} onClick={deleteSelected}>{deleting ? "Deleting…" : `Delete ${selected.size || ""}`}</button>
         <button className="primary" disabled={selected.size === 0} onClick={() => setDraftOpen(true)}>Draft {selected.size || ""}</button>
       </div>
 
@@ -292,6 +316,7 @@ export default function LeadsPage() {
       {menu && (
         <div className="ctx-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
           <button onClick={() => { setMenu(null); setDraftOpen(true); }}>Draft {selected.size} selected into a campaign…</button>
+          <button onClick={() => { setMenu(null); void deleteSelected(); }}>Delete {selected.size} selected from the sheet…</button>
           <button onClick={() => { setMenu(null); setSelected(new Set()); }}>Clear selection</button>
         </div>
       )}

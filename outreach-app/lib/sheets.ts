@@ -52,8 +52,18 @@ export async function listLeadTabs(): Promise<{ sheetId: number; title: string }
   const data = await call<{ sheets: { properties: { sheetId: number; title: string } }[] }>("GET", "", undefined, {
     fields: "sheets.properties(sheetId,title)",
   });
-  return data.sheets.map((s) => s.properties).filter((p) => p.title !== "ICPs" && !/backup/i.test(p.title));
+  return data.sheets.map((s) => s.properties).filter((p) => p.title !== "ICPs" && p.title !== DELETED_TAB && !/backup/i.test(p.title));
 }
+
+async function allTabs(): Promise<{ sheetId: number; title: string }[]> {
+  const data = await call<{ sheets: { properties: { sheetId: number; title: string } }[] }>("GET", "", undefined, {
+    fields: "sheets.properties(sheetId,title)",
+  });
+  return data.sheets.map((s) => s.properties);
+}
+
+/** Deleted rows are copied here first, so a delete from the app can always be undone by hand. */
+export const DELETED_TAB = "Deleted leads";
 
 export async function createLeadList(title: string): Promise<void> {
   const reply = await call<{ replies: { addSheet: { properties: { sheetId: number } } }[] }>("POST", ":batchUpdate", {
@@ -145,6 +155,46 @@ export async function writeLeadFields(tab: string, key: string, rowHint: number 
   const cached = cache.get(tab)?.leads.find((l) => l.key === key);
   if (cached) for (const [col, value] of Object.entries(updates)) cached.fields[col] = typeof value === "boolean" ? (value ? "TRUE" : "FALSE") : value;
   return row;
+}
+
+// ---- deleting ----
+
+/**
+ * Delete Leads (by Website + Contact key) from a tab. Each row is first appended, unchanged, to the
+ * "Deleted leads" tab with where it came from and when; then the rows are removed bottom-up in one
+ * request. Rows are located by a fresh read just before deleting, so sorting the sheet is safe.
+ */
+export async function deleteLeads(tab: string, keys: string[]): Promise<{ deleted: number; missing: string[] }> {
+  if (tab === DELETED_TAB) throw new Error("Rows in the Deleted leads tab can only be removed in the sheet itself.");
+  const tabs = await allTabs();
+  const source = tabs.find((t) => t.title === tab);
+  if (!source) throw new Error(`Tab "${tab}" not found.`);
+  let list = await readLeadList(tab, { force: true });
+  const wanted = new Set(keys);
+  const found = list.leads.filter((l) => wanted.has(l.key));
+  const missing = keys.filter((k) => !found.some((l) => l.key === k));
+  if (found.length === 0) return { deleted: 0, missing };
+
+  // 1. archive copy
+  if (!tabs.some((t) => t.title === DELETED_TAB)) {
+    await call("POST", ":batchUpdate", { requests: [{ addSheet: { properties: { title: DELETED_TAB, gridProperties: { frozenRowCount: 1 } } } }] });
+    await call("PUT", `/values/${encodeURIComponent(tabRange(DELETED_TAB, "A1"))}`, { values: [["Deleted from", "Deleted at", ...STANDARD_HEADER]] }, { valueInputOption: "RAW" });
+  }
+  const stamp = new Date().toISOString();
+  await call("POST", `/values/${encodeURIComponent(tabRange(DELETED_TAB, "A1"))}:append`, {
+    values: found.map((l) => [tab, stamp, ...STANDARD_HEADER.map((h) => l.fields[h] ?? "")]),
+  }, { valueInputOption: "RAW", insertDataOption: "INSERT_ROWS" });
+
+  // 2. delete, re-locating rows right before (they may have moved while archiving)
+  list = await readLeadList(tab, { force: true });
+  const rows = list.leads.filter((l) => wanted.has(l.key)).map((l) => l.row).sort((a, b) => b - a);
+  if (rows.length) {
+    await call("POST", ":batchUpdate", {
+      requests: rows.map((r) => ({ deleteDimension: { range: { sheetId: source.sheetId, dimension: "ROWS", startIndex: r - 1, endIndex: r } } })),
+    });
+  }
+  cache.delete(tab);
+  return { deleted: rows.length, missing };
 }
 
 // ---- cross-tab index of emailed addresses (for Reply matching) ----

@@ -28,6 +28,8 @@ export async function flushSheetWrites(): Promise<void> {
         run("DELETE FROM sheet_writes WHERE id = ?", w.id);
         run("UPDATE emails SET lead_row = ? WHERE lead_tab = ? AND lead_key = ?", row, w.lead_tab, w.lead_key);
       } catch (e) {
+        // the Lead was deleted from the sheet: nothing left to tick
+        if (/^Lead .* not found on tab/.test((e as Error).message)) { run("DELETE FROM sheet_writes WHERE id = ?", w.id); continue; }
         run("UPDATE sheet_writes SET attempts = attempts + 1, last_error = ? WHERE id = ?", (e as Error).message, w.id);
       }
     }

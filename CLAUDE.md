@@ -161,7 +161,7 @@ No outreach skill exists yet. Known constraints to encode:
 - Use sheet columns as inputs: N (business hooks), T (personal hook/common ground), M (pain), P (fit reason). Hot/Warm leads first; skip rows whose `email_sent` checkbox is TRUE.
 - Drafting/sending is moving to the outreach app (see `docs/scope.md`); it ticks `email_sent`, `followup_sent`, `email_reply` itself.
 - Offer per ICP: agencies = white-label 60-sec text-back → LLM qualification → booking → booked-rate dashboard; gulf-marketplaces = WhatsApp/Instagram inquiry automation + support dashboard.
-- **Outreach app:** `outreach-app/` (Next.js + SQLite, see its README) now covers drafting, campaigns, sending from multiple Mailboxes, reply detection and checkbox tracking. The old `outreach/app/server.py` outbox is superseded; never run both against the same mailbox.
+- **Outreach app:** `outreach-app/` (Next.js + SQLite, see its README) now covers drafting, campaigns, sending from multiple Mailboxes, reply detection and checkbox tracking. The old `outreach/app/server.py` outbox is superseded; never run both against the same mailbox. Its Leads page lets Maaz delete rows he selects (each is copied to a `Deleted leads` tab first); Claude itself still never deletes sheet rows.
 
 ---
 
