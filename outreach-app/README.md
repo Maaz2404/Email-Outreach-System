@@ -95,5 +95,6 @@ The Docker files (`Dockerfile`, `deploy/docker-compose.yml`, `.github/workflows/
   - Out-of-office replies tick nothing.
   - Not-interested replies and bounces are added to the Suppression list.
   - A message from another person at the same company domain is flagged for review.
+- **Pages:** Overview at `/` (KPIs, active campaigns, what needs attention, mailbox usage today); Leads at `/leads`. Sidebar badges count drafts, follow-ups and replies waiting; the health chip at its foot lists problems. Light/dark theme follows the system, with a toggle.
 - **Deleting Leads** (Leads page, select → Delete): rows are copied to a `Deleted leads` tab (with the source tab and time) and then removed from the sheet. Their unsent emails are cancelled; sent history stays. **Discard all** on a campaign's Drafts removes every Draft.
 - **Sheet writes:** when the sheet changes, the app re-reads the header and finds the row by Website + Contact, so sorting or inserting rows in the sheet is safe.

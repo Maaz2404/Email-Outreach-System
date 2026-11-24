@@ -33,11 +33,13 @@ export function briefOf(c: CampaignRow): DraftingBrief {
 }
 
 export function listCampaigns() {
-  return all<CampaignRow & { drafts: number; queued: number; sent: number; mailboxes: string | null }>(
+  return all<CampaignRow & { drafts: number; queued: number; sent: number; replied: number; mailboxes: string | null }>(
     `SELECT c.*,
        (SELECT COUNT(*) FROM emails e WHERE e.campaign_id = c.id AND e.status IN ('draft','generating')) AS drafts,
        (SELECT COUNT(*) FROM emails e WHERE e.campaign_id = c.id AND e.status IN ('confirmed','scheduled','sending')) AS queued,
        (SELECT COUNT(*) FROM emails e WHERE e.campaign_id = c.id AND e.status IN ('sent','bounced')) AS sent,
+       (SELECT COUNT(DISTINCT e.lead_tab || '|' || e.lead_key) FROM emails e WHERE e.campaign_id = c.id
+          AND EXISTS (SELECT 1 FROM replies r WHERE r.lead_key = e.lead_key AND r.lead_tab = e.lead_tab AND r.kind = 'reply')) AS replied,
        (SELECT GROUP_CONCAT(m.email, ', ') FROM campaign_mailboxes cm JOIN mailboxes m ON m.id = cm.mailbox_id WHERE cm.campaign_id = c.id) AS mailboxes
      FROM campaigns c ORDER BY c.status = 'archived', c.id DESC`,
   );

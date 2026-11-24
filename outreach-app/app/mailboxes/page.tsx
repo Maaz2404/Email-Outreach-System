@@ -1,7 +1,10 @@
 "use client";
 import { useState } from "react";
-import { api, fmtDate, useData } from "@/components/api";
-import { Badge, ErrorBar, Modal } from "@/components/ui";
+import { api, fmtRel, useData, usePending } from "@/components/api";
+import { Avatar } from "@/components/avatar";
+import { UsageLine } from "@/components/cards";
+import { Icon } from "@/components/icons";
+import { Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, Modal, MoreMenu, PageHeader, Skeleton, toast } from "@/components/ui";
 
 interface Mailbox {
   id: number; label: string; email: string; display_name: string; smtp_host: string; smtp_port: number; smtp_secure: number;
@@ -12,130 +15,197 @@ interface Mailbox {
 type Preset = { smtp_host: string; smtp_port: number; smtp_secure: number; imap_host: string; imap_port: number; save_to_sent: number };
 
 const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", save_to_sent: 0, daily_limit: 30, followup_share: 15, hard_cap: null as number | null };
+type Form = typeof EMPTY & { id?: number };
 
 export default function MailboxesPage() {
-  const { data, error, reload } = useData<{ mailboxes: Mailbox[]; presets: Record<string, Preset> }>("/api/mailboxes");
-  const [err, setErr] = useState<string | null>(null);
-  const [form, setForm] = useState<(typeof EMPTY & { id?: number }) | null>(null);
-  const [testing, setTesting] = useState<number | null>(null);
-  const [testResult, setTestResult] = useState<Record<number, string>>({});
-
-  async function save() {
-    if (!form) return;
-    try {
-      const { id, ...body } = form;
-      const payload = { ...body, username: body.username || body.email, password: body.password || undefined };
-      if (id) await api(`/api/mailboxes/${id}`, { method: "PATCH", body: payload });
-      else {
-        const r = await api<{ id: number }>("/api/mailboxes", { body: payload });
-        void test(r.id);
-      }
-      setForm(null);
-      await reload();
-    } catch (e) {
-      setErr((e as Error).message);
-    }
-  }
+  const { data, error, reload } = useData<{ mailboxes: Mailbox[]; presets: Record<string, Preset> }>("/api/mailboxes", 60_000);
+  const [form, setForm] = useState<Form | null>(null);
+  const [testResult, setTestResult] = useState<Record<number, { ok: boolean; text: string }>>({});
+  const pend = usePending();
 
   async function test(id: number) {
-    setTesting(id);
-    try {
-      const r = await api<{ smtp: string; imap: string }>(`/api/mailboxes/${id}/test`, { body: {} });
-      setTestResult((t) => ({ ...t, [id]: r.smtp === "ok" && r.imap === "ok" ? "SMTP and IMAP OK" : `SMTP: ${r.smtp} · IMAP: ${r.imap}` }));
-      await reload();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setTesting(null);
-    }
+    await pend.run(`test:${id}`, async () => {
+      try {
+        const r = await api<{ smtp: string; imap: string }>(`/api/mailboxes/${id}/test`, { body: {} });
+        const ok = r.smtp === "ok" && r.imap === "ok";
+        setTestResult((t) => ({ ...t, [id]: { ok, text: ok ? "SMTP and IMAP connected" : `SMTP: ${r.smtp} · IMAP: ${r.imap}` } }));
+        if (ok) toast.success("Connection works"); else toast.error("Connection test failed");
+        await reload();
+      } catch (e) {
+        toast.error((e as Error).message);
+      }
+    });
   }
 
-  async function remove(id: number) {
-    if (!confirm("Delete this Mailbox?")) return;
-    try {
-      await api(`/api/mailboxes/${id}`, { method: "DELETE" });
-      await reload();
-    } catch (e) {
-      setErr((e as Error).message);
-    }
+  async function remove(m: Mailbox) {
+    const ok = await confirmDialog({ tone: "danger", title: `Delete ${m.email}?`, confirmLabel: "Delete mailbox",
+      body: m.campaigns.length ? `It is used by ${m.campaigns.map((c) => c.name).join(", ")}. Its stored password is deleted too.` : "Its stored password is deleted too." });
+    if (!ok) return;
+    await pend.run(`del:${m.id}`, async () => {
+      try {
+        await api(`/api/mailboxes/${m.id}`, { method: "DELETE" });
+        toast.success("Mailbox deleted");
+        await reload();
+      } catch (e) {
+        toast.error((e as Error).message);
+      }
+    });
   }
-
-  const f = form;
-  const set = (p: Partial<typeof EMPTY>) => setForm((x) => x && { ...x, ...p });
 
   return (
     <div>
-      <div className="row between">
-        <h1>Mailboxes</h1>
-        <button className="primary" onClick={() => setForm({ ...EMPTY })}>Connect a Mailbox</button>
-      </div>
-      <ErrorBar error={error || err} onClose={() => setErr(null)} />
-      <table>
-        <thead><tr><th>Mailbox</th><th>Status</th><th>Servers</th><th>Campaign</th><th>Today (sent · queued) / Daily limit</th><th>Hard cap</th><th>Last inbox check</th><th /></tr></thead>
-        <tbody>
-          {data?.mailboxes.map((m) => (
-            <tr key={m.id}>
-              <td><strong>{m.email}</strong><div className="muted small-text">{m.display_name}{m.label !== m.email ? ` · ${m.label}` : ""}</div></td>
-              <td><Badge value={m.status} />{m.last_error && <div className="small-text" style={{ color: "var(--bad)" }}>{m.last_error}</div>}{testResult[m.id] && <div className="small-text muted">{testResult[m.id]}</div>}</td>
-              <td className="small-text muted">{m.smtp_host}:{m.smtp_port} · {m.imap_host}:{m.imap_port}{m.save_to_sent ? " · copies to Sent" : ""}</td>
-              <td className="small-text">{m.campaigns.length ? m.campaigns.map((c) => c.name).join(", ") : <span className="muted">none</span>}</td>
-              <td className="small-text">
-                <span style={m.planned_today > m.daily_limit ? { color: "var(--bad)", fontWeight: 600 } : undefined}
-                  title={m.planned_today > m.daily_limit ? "Above the Daily limit: still sends unless a Hard cap is set" : undefined}>
-                  {m.sent_today} · {m.planned_today - m.sent_today} / {m.daily_limit}{m.planned_today > m.daily_limit ? " ⚠" : ""}
-                </span>
-                <div className="muted">Follow-ups {m.followups_sent_today}/{m.followup_share}</div>
-              </td>
-              <td className="small-text">{m.hard_cap ?? <span className="muted">none</span>}</td>
-              <td className="small-text">{fmtDate(m.imap_last_poll)}</td>
-              <td className="row">
-                <button className="small" disabled={testing === m.id} onClick={() => test(m.id)}>{testing === m.id ? "Testing…" : m.status === "error" ? "Test & re-enable" : "Test"}</button>
-                <button className="small" onClick={() => setForm({ ...EMPTY, ...m, password: "" })}>Edit</button>
-                <button className="small danger" onClick={() => remove(m.id)}>Delete</button>
-              </td>
-            </tr>
-          ))}
-          {data?.mailboxes.length === 0 && <tr><td colSpan={8} className="muted">No Mailboxes yet.</td></tr>}
-        </tbody>
-      </table>
-      <p className="muted small-text">Gmail: turn on 2-Step Verification, then create an app password at myaccount.google.com/apppasswords. Hostinger: use the mailbox password. Passwords are stored encrypted.</p>
-
-      {f && (
-        <Modal title={f.id ? `Edit ${f.email}` : "Connect a Mailbox"} onClose={() => setForm(null)} wide>
-          {!f.id && (
-            <div className="row">
-              <span className="muted">Preset:</span>
-              {Object.entries(data?.presets ?? {}).map(([name, p]) => <button key={name} className="small" onClick={() => set(p)}>{name}</button>)}
-            </div>
-          )}
-          <div className="grid2">
-            <div><label>Email address</label><input value={f.email} disabled={Boolean(f.id)} onChange={(e) => set({ email: e.target.value })} style={{ width: "100%" }} /></div>
-            <div><label>Display name (From)</label><input value={f.display_name} onChange={(e) => set({ display_name: e.target.value })} style={{ width: "100%" }} /></div>
-            <div><label>Label (optional)</label><input value={f.label} onChange={(e) => set({ label: e.target.value })} style={{ width: "100%" }} /></div>
-            <div><label>Login username (defaults to the address)</label><input value={f.username} onChange={(e) => set({ username: e.target.value })} style={{ width: "100%" }} /></div>
-            <div><label>{f.id ? "Password / app password (leave blank to keep)" : "Password / app password"}</label><input type="password" value={f.password} onChange={(e) => set({ password: e.target.value })} style={{ width: "100%" }} autoComplete="new-password" /></div>
-            <div />
-            <div><label>SMTP host</label><input value={f.smtp_host} onChange={(e) => set({ smtp_host: e.target.value })} style={{ width: "100%" }} /></div>
-            <div className="row" style={{ alignItems: "flex-end" }}>
-              <div><label>SMTP port</label><input type="number" value={f.smtp_port} onChange={(e) => set({ smtp_port: Number(e.target.value) })} style={{ width: 90 }} /></div>
-              <label className="inline"><input type="checkbox" checked={Boolean(f.smtp_secure)} onChange={(e) => set({ smtp_secure: e.target.checked ? 1 : 0 })} /> SSL/TLS (465)</label>
-            </div>
-            <div><label>IMAP host</label><input value={f.imap_host} onChange={(e) => set({ imap_host: e.target.value })} style={{ width: "100%" }} /></div>
-            <div><label>IMAP port</label><input type="number" value={f.imap_port} onChange={(e) => set({ imap_port: Number(e.target.value) })} style={{ width: 90 }} /></div>
-            <div><label>Daily limit (warning only: you get warned above this many emails per Pakistan day, first emails + Follow-ups)</label><input type="number" min={1} value={f.daily_limit} onChange={(e) => set({ daily_limit: Number(e.target.value) })} style={{ width: 90 }} /></div>
-            <div><label>Hard cap (optional: never send more than this per day; extras move to tomorrow. Blank = no cap)</label><input type="number" min={1} value={f.hard_cap ?? ""} placeholder="none" onChange={(e) => set({ hard_cap: e.target.value === "" ? null : Number(e.target.value) })} style={{ width: 90 }} /></div>
-            <div><label>Follow-up share (Follow-ups drafted per day; with a Hard cap, also the most sent per day)</label><input type="number" min={0} value={f.followup_share} onChange={(e) => set({ followup_share: Number(e.target.value) })} style={{ width: 90 }} /></div>
-          </div>
-          <label className="inline" style={{ marginTop: 10 }}>
-            <input type="checkbox" checked={Boolean(f.save_to_sent)} onChange={(e) => set({ save_to_sent: e.target.checked ? 1 : 0 })} />
-            Copy sent emails into the Sent folder over IMAP (on for Hostinger; Gmail does this itself)
-          </label>
-          <div className="row" style={{ marginTop: 14 }}>
-            <button className="primary" onClick={save}>{f.id ? "Save" : "Connect & test"}</button>
-            <button onClick={() => setForm(null)}>Cancel</button>
-          </div>
-        </Modal>
+      <PageHeader title="Mailboxes" subtitle="The inboxes campaigns send from. Inboxes are checked for replies about every 90 seconds."
+        actions={<Button variant="primary" icon="plus" onClick={() => setForm({ ...EMPTY })}>Connect a mailbox</Button>} />
+      <ErrorBar error={error} onRetry={() => void reload()} />
+      {!data && !error && <div className="cards"><Skeleton h={190} r={14} /><Skeleton h={190} r={14} /></div>}
+      {data?.mailboxes.length === 0 && (
+        <div className="card"><EmptyState icon="mail" title="No mailboxes yet" action={<Button variant="primary" icon="plus" onClick={() => setForm({ ...EMPTY })}>Connect a mailbox</Button>}>
+          Connect Gmail, Hostinger or any SMTP/IMAP inbox. Passwords are stored encrypted.
+        </EmptyState></div>
       )}
+      {data && data.mailboxes.length > 0 && (
+        <div className="cards">
+          {data.mailboxes.map((m) => {
+            const tr = testResult[m.id];
+            return (
+              <div key={m.id} className="card mb-card">
+                <div className="row between" style={{ flexWrap: "nowrap", alignItems: "flex-start" }}>
+                  <div className="row tight" style={{ minWidth: 0, flexWrap: "nowrap" }}>
+                    <Avatar name={m.email} size={36} round />
+                    <div style={{ minWidth: 0 }}>
+                      <div className="cell-strong truncate">{m.email}</div>
+                      <div className="card-sub truncate">{m.display_name}{m.label && m.label !== m.email ? ` · ${m.label}` : ""}</div>
+                    </div>
+                  </div>
+                  <MoreMenu items={[
+                    { label: m.status === "error" ? "Test & re-enable" : "Test connection", icon: "refresh", onClick: () => void test(m.id) },
+                    { label: "Edit settings", icon: "edit", onClick: () => setForm({ ...EMPTY, ...m, password: "" }) },
+                    "sep",
+                    { label: "Delete mailbox…", icon: "trash", danger: true, onClick: () => void remove(m) },
+                  ]} />
+                </div>
+                <div className="row">
+                  <Badge value={m.status} />
+                  <span className="muted small-text">{m.imap_last_poll ? `Inbox checked ${fmtRel(m.imap_last_poll)}` : "Inbox not checked yet"}</span>
+                </div>
+                {m.last_error && <div className="callout bad" style={{ margin: 0 }}><Icon name="alert" className="callout-icon" /><div className="grow small-text">{m.last_error}</div>
+                  <Button size="sm" pending={pend.is(`test:${m.id}`)} onClick={() => test(m.id)}>Test & re-enable</Button></div>}
+                {tr && <div className="small-text row tight" style={{ color: tr.ok ? "var(--good)" : "var(--bad)" }}><Icon name={tr.ok ? "check" : "alert"} size={14} />{tr.text}</div>}
+                <div>
+                  <div className="row between small-text mb-3" style={{ marginBottom: 6 }}><span className="text-2" style={{ fontWeight: 550 }}>Today</span><span className="muted">follow-ups {m.followups_sent_today}/{m.followup_share}</span></div>
+                  <UsageLine m={m} />
+                </div>
+                <div className="row between small-text" style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+                  <span className="muted truncate">{m.campaigns.length ? <>Used by {m.campaigns.map((c) => c.name).join(", ")}</> : "Not in a campaign"}</span>
+                  {pend.is(`test:${m.id}`) || pend.is(`del:${m.id}`) ? <span className="row tight muted"><span className="spinner" style={{ width: 12, height: 12 }} />{pend.is(`del:${m.id}`) ? "Deleting" : "Testing"}</span> : null}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <p className="muted small-text mt-4">Gmail: turn on 2-Step Verification, then create an app password at myaccount.google.com/apppasswords. Hostinger: use the mailbox password.</p>
+
+      {form && <MailboxForm initial={form} presets={data?.presets ?? {}} onClose={() => setForm(null)}
+        onSaved={async (newId) => { setForm(null); await reload(); if (newId) void test(newId); }} />}
     </div>
+  );
+}
+
+function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; presets: Record<string, Preset>; onClose: () => void; onSaved: (newId?: number) => void }) {
+  const [f, setF] = useState<Form>(initial);
+  const [preset, setPreset] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const set = (p: Partial<Form>) => setF((x) => ({ ...x, ...p }));
+  const editing = Boolean(f.id);
+
+  const problems: string[] = [];
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email.trim())) problems.push("Enter a valid email address.");
+  if (!editing && !f.password) problems.push("Enter the password or app password.");
+  if (!f.smtp_host.trim() || !f.imap_host.trim()) problems.push("Pick a provider or fill in the SMTP and IMAP hosts.");
+  if (!(f.smtp_port > 0) || !(f.imap_port > 0)) problems.push("Ports must be numbers.");
+  if (!(f.daily_limit >= 1)) problems.push("Daily limit must be at least 1.");
+  if (f.hard_cap !== null && !(f.hard_cap >= 1 && f.hard_cap <= 500)) problems.push("Hard cap must be 1–500, or blank.");
+  if (f.followup_share < 0 || f.followup_share > f.daily_limit) problems.push("Follow-up share must be between 0 and the Daily limit.");
+
+  async function save() {
+    if (problems.length || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const { id, ...body } = f;
+      const payload = { ...body, username: body.username || body.email, password: body.password || undefined };
+      if (id) {
+        await api(`/api/mailboxes/${id}`, { method: "PATCH", body: payload });
+        toast.success("Mailbox saved");
+        onSaved();
+      } else {
+        const r = await api<{ id: number }>("/api/mailboxes", { body: payload });
+        toast.success("Mailbox connected · testing…");
+        onSaved(r.id);
+      }
+    } catch (e) {
+      setErr((e as Error).message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={editing ? `Edit ${f.email}` : "Connect a mailbox"} onClose={onClose} wide busy={busy}
+      footer={<>
+        {problems.length > 0 && <span className="small-text muted grow">{problems[0]}</span>}
+        <Button onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button variant="primary" pending={busy} disabled={problems.length > 0} onClick={save}>{editing ? "Save changes" : "Connect & test"}</Button>
+      </>}>
+      <ErrorBar error={err} onClose={() => setErr(null)} />
+      {!editing && Object.keys(presets).length > 0 && (
+        <>
+          <div className="field"><label>Provider</label></div>
+          <div className="preset-tiles" style={{ marginTop: -8 }}>
+            {Object.entries(presets).map(([name, p]) => (
+              <button key={name} type="button" className={preset === name ? "on" : ""} onClick={() => { set(p); setPreset(name); }}>{name}</button>
+            ))}
+            <button type="button" className={preset === "custom" ? "on" : ""} onClick={() => setPreset("custom")}>Other (SMTP/IMAP)</button>
+          </div>
+        </>
+      )}
+      <form onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <div className="grid2" style={{ gap: "0 16px" }}>
+          <Field label="Email address" htmlFor="mb-email"><input id="mb-email" type="email" value={f.email} disabled={editing} onChange={(e) => set({ email: e.target.value })} autoComplete="off" /></Field>
+          <Field label={editing ? "Password / app password" : "Password / app password"} htmlFor="mb-pw" hint={editing ? "Leave blank to keep the current one." : "Stored encrypted."}>
+            <input id="mb-pw" type="password" value={f.password} onChange={(e) => set({ password: e.target.value })} autoComplete="new-password" />
+          </Field>
+          <Field label="From name" htmlFor="mb-dn"><input id="mb-dn" value={f.display_name} onChange={(e) => set({ display_name: e.target.value })} /></Field>
+          <Field label="Label" htmlFor="mb-lb" hint="Optional, for your own reference."><input id="mb-lb" value={f.label} onChange={(e) => set({ label: e.target.value })} /></Field>
+        </div>
+
+        <h4 className="muted" style={{ fontSize: 11.5, textTransform: "uppercase", letterSpacing: "0.05em", margin: "8px 0 12px" }}>Sending limits</h4>
+        <div className="grid3">
+          <Field label="Daily limit" htmlFor="mb-dl" hint="Warns above this many per Pakistan day."><input id="mb-dl" type="number" min={1} value={f.daily_limit} onChange={(e) => set({ daily_limit: Number(e.target.value) })} /></Field>
+          <Field label="Hard cap" htmlFor="mb-hc" hint="Never sends more; extras wait for tomorrow. Blank = none."><input id="mb-hc" type="number" min={1} max={500} value={f.hard_cap ?? ""} placeholder="none" onChange={(e) => set({ hard_cap: e.target.value === "" ? null : Number(e.target.value) })} /></Field>
+          <Field label="Follow-up share" htmlFor="mb-fs" hint="Follow-ups drafted per day."><input id="mb-fs" type="number" min={0} value={f.followup_share} onChange={(e) => set({ followup_share: Number(e.target.value) })} /></Field>
+        </div>
+
+        <details open={editing || preset === "custom"} className="mt-2">
+          <summary>Server settings</summary>
+          <div className="grid2 mt-3" style={{ gap: "0 16px" }}>
+            <Field label="SMTP host" htmlFor="mb-sh"><input id="mb-sh" value={f.smtp_host} onChange={(e) => set({ smtp_host: e.target.value })} /></Field>
+            <div className="row" style={{ alignItems: "flex-start", gap: 16 }}>
+              <Field label="SMTP port" htmlFor="mb-sp"><input id="mb-sp" className="narrow" type="number" value={f.smtp_port} onChange={(e) => set({ smtp_port: Number(e.target.value) })} /></Field>
+              <Field label="Security"><label className="check-label" style={{ height: 34 }}><input type="checkbox" checked={Boolean(f.smtp_secure)} onChange={(e) => set({ smtp_secure: e.target.checked ? 1 : 0 })} /> SSL/TLS</label></Field>
+            </div>
+            <Field label="IMAP host" htmlFor="mb-ih"><input id="mb-ih" value={f.imap_host} onChange={(e) => set({ imap_host: e.target.value })} /></Field>
+            <Field label="IMAP port" htmlFor="mb-ip"><input id="mb-ip" className="narrow" type="number" value={f.imap_port} onChange={(e) => set({ imap_port: Number(e.target.value) })} /></Field>
+            <Field label="Login username" htmlFor="mb-un" hint="Defaults to the email address."><input id="mb-un" value={f.username} onChange={(e) => set({ username: e.target.value })} autoComplete="off" /></Field>
+            <Field label="Sent folder">
+              <label className="check-label" style={{ minHeight: 34 }}><input type="checkbox" checked={Boolean(f.save_to_sent)} onChange={(e) => set({ save_to_sent: e.target.checked ? 1 : 0 })} /> Copy sent emails into Sent over IMAP</label>
+              <div className="hint">On for Hostinger; Gmail does this itself.</div>
+            </Field>
+          </div>
+        </details>
+        <button type="submit" hidden />
+      </form>
+    </Modal>
   );
 }
