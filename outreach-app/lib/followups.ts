@@ -8,7 +8,7 @@ import { chat } from "./llm.ts";
 import { rootOf, senderFirstName } from "./campaigns.ts";
 import { isSuppressed } from "./suppression.ts";
 import { dayUsage } from "./dailyLimit.ts";
-import { DAY_MS, nextWindow, pktDateKey, pktMinutes, randomTimes, tomorrowWindow } from "./schedule.ts";
+import { DAY_MS, nextWindow, parseHm, pktDateKey, pktMinutes, randomTimes, tomorrowWindow } from "./schedule.ts";
 import { followupSettings, followupWindow, getSetting, setSetting } from "./settings.ts";
 
 /** A first email joins the Line-up 3 days after it was sent... */
@@ -283,16 +283,43 @@ export function regenerateFollowup(id: number): void {
 // ---- Confirming ----
 
 export type SendDay = "today" | "tomorrow";
+/** When confirmed Follow-ups go out: today's or tomorrow's sending window, or a custom interval. */
+export type SendWhen = SendDay | { date: string; from: string; to: string };
 
 /**
- * Confirm drafts: each Mailbox's spread at random times over what is left of the sending window
- * ("today": the rest of today's window, or tomorrow's once it has ended), or over tomorrow's whole window.
+ * The interval to spread confirmed Follow-ups over. "today" is the rest of today's sending window
+ * (tomorrow's once it has ended); "tomorrow" is tomorrow's whole window; a custom interval is a
+ * Pakistan-time date with from/to times, clipped to start no earlier than now.
  */
-export function confirmFollowups(ids: number[] | "all", now: Date = new Date(), day: SendDay = "today"): number {
+export function sendInterval(when: SendWhen, now: Date = new Date()): { start: Date; end: Date } {
+  const { startMin, endMin } = followupWindow();
+  if (when === "tomorrow") return tomorrowWindow(now, startMin, endMin);
+  if (when === "today") return nextWindow(now, startMin, endMin);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(when.date ?? "")) throw new Error("Pick a date for the custom interval");
+  const from = parseHm(when.from ?? ""), to = parseHm(when.to ?? "");
+  if (to <= from) throw new Error("The interval must end after it starts");
+  const day = Date.parse(`${when.date}T00:00:00+05:00`);
+  if (Number.isNaN(day)) throw new Error("Invalid date");
+  const end = new Date(day + to * 60_000);
+  if (end.getTime() <= now.getTime() + 5 * 60_000) throw new Error("That interval has already passed");
+  if (day > now.getTime() + 14 * DAY_MS) throw new Error("Pick a date within the next two weeks");
+  return { start: new Date(Math.max(day + from * 60_000, now.getTime())), end };
+}
+
+/** Confirm drafts: each Mailbox's spread at random times over the chosen interval (see sendInterval). */
+export function confirmFollowups(ids: number[] | "all", now: Date = new Date(), when: SendWhen = "today"): number {
   const drafts = all<EmailRow>("SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND body != '' ORDER BY id")
     .filter((e) => ids === "all" || ids.includes(e.id));
-  const { startMin, endMin } = followupWindow();
-  const win = day === "tomorrow" ? tomorrowWindow(now, startMin, endMin) : nextWindow(now, startMin, endMin);
+  const win = sendInterval(when, now);
+  // drafted follow-ups are cancelled once their first email is 8 days old: don't schedule past that
+  const late = drafts.filter((d) => {
+    if (!d.prepared || !d.parent_email_id) return false;
+    const p = get<{ sent_at: string | null }>("SELECT sent_at FROM emails WHERE id = ?", d.parent_email_id);
+    return !!p?.sent_at && Date.parse(p.sent_at) + EXPIRE_AT_MS < win.end.getTime();
+  });
+  if (late.length) {
+    throw new Error(`${late.length === 1 ? "1 follow-up" : `${late.length} follow-ups`} would expire before that interval ends (first email turns 8 days old). Pick an earlier time.`);
+  }
   const byMailbox = new Map<number, number[]>();
   for (const d of drafts) byMailbox.set(d.mailbox_id!, [...(byMailbox.get(d.mailbox_id!) ?? []), d.id]);
   tx(() => {

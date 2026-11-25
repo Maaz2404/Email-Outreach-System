@@ -16,7 +16,7 @@ delete process.env.SHEET_ID;
 for (const k of Object.keys(process.env)) if (/_API_KEY$|^LLM_/.test(k)) delete process.env[k];
 
 const { all, get, run } = await import("../lib/db.ts");
-const { pktDayStart } = await import("../lib/schedule.ts");
+const { pktDayStart, pktDateKey } = await import("../lib/schedule.ts");
 const { createMailbox, updateMailbox } = await import("../lib/mailboxes.ts");
 const { createCampaign, setCampaignMailboxes, manualFollowup, setState } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
@@ -117,6 +117,16 @@ test("Follow-up module: Line-up → prepare → confirm → send in thread, with
   const t = get<{ scheduled_at: string }>("SELECT scheduled_at FROM emails WHERE id = ?", one.id)!;
   const tomorrowStart = pktDayStart(now).getTime() + DAY;
   assert.ok(Date.parse(t.scheduled_at) >= tomorrowStart + 13 * 3_600_000 && Date.parse(t.scheduled_at) <= tomorrowStart + 22 * 3_600_000, `tomorrow 13:00-22:00 PKT (${t.scheduled_at})`);
+  // a custom interval: only inside it
+  fu.unconfirmFollowup(one.id);
+  const tomorrowKey = pktDateKey(new Date(now.getTime() + DAY));
+  assert.equal(fu.confirmFollowups([one.id], now, { date: tomorrowKey, from: "15:00", to: "16:30" }), 1);
+  const cu = get<{ scheduled_at: string }>("SELECT scheduled_at FROM emails WHERE id = ?", one.id)!;
+  assert.ok(Date.parse(cu.scheduled_at) >= tomorrowStart + 15 * 3_600_000 && Date.parse(cu.scheduled_at) <= tomorrowStart + 16.5 * 3_600_000, `custom 15:00-16:30 PKT (${cu.scheduled_at})`);
+  fu.unconfirmFollowup(one.id);
+  assert.throws(() => fu.sendInterval({ date: tomorrowKey, from: "16:00", to: "15:00" }, now), /end after/);
+  assert.throws(() => fu.sendInterval({ date: pktDateKey(new Date(now.getTime() - DAY)), from: "10:00", to: "11:00" }, now), /already passed/);
+  assert.throws(() => fu.confirmFollowups([one.id], now, { date: pktDateKey(new Date(now.getTime() + 10 * DAY)), from: "10:00", to: "11:00" }), /would expire/);
   fu.unconfirmFollowup(one.id);
   assert.equal(fu.confirmFollowups([one.id]), 1);
 
