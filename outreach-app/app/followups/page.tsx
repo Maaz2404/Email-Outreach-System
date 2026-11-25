@@ -4,7 +4,7 @@ import { api, fmtDate, fmtRel, plural, useData, usePending } from "@/components/
 import { Avatar } from "@/components/avatar";
 import { Icon } from "@/components/icons";
 import {
-  Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, FitBadge, PageHeader, SkeletonCards, Spinner, Tabs, toast,
+  Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, FitBadge, PageHeader, Segmented, SkeletonCards, Spinner, Tabs, toast,
 } from "@/components/ui";
 
 interface Entry {
@@ -26,12 +26,20 @@ interface Data { settings: Settings; mailboxes: MailboxLineup[]; removed: Entry[
 type View = "lineup" | "review" | "scheduled" | "sent" | "removed" | "prompt";
 type Act = (key: string, fn: () => Promise<unknown>, done?: string) => Promise<boolean>;
 type Pend = ReturnType<typeof usePending>;
+type SendDay = "today" | "tomorrow";
+const DAY_KEY = "followups.sendDay";
+const hmToMin = (s: string) => { const [h, m] = s.split(":").map(Number); return h * 60 + (m || 0); };
+/** minutes since midnight, Pakistan time (UTC+5) */
+const pktNowMin = () => { const d = new Date(); return (d.getUTCHours() * 60 + d.getUTCMinutes() + 300) % 1440; };
 
 export default function FollowupsPage() {
   const [poll, setPoll] = useState<number | false>(false);
   const { data, error, reload } = useData<Data>("/api/followups", poll);
   const [view, setView] = useState<View>("lineup");
   const [edits, setEdits] = useState<Record<number, string>>({});
+  const [sendDay, setSendDayState] = useState<SendDay>("today");
+  useEffect(() => { try { if (localStorage.getItem(DAY_KEY) === "tomorrow") setSendDayState("tomorrow"); } catch { /* ignore */ } }, []);
+  const setSendDay = (d: SendDay) => { setSendDayState(d); try { localStorage.setItem(DAY_KEY, d); } catch { /* ignore */ } };
   const pend = usePending();
 
   const review = data?.review ?? [];
@@ -67,11 +75,15 @@ export default function FollowupsPage() {
     const n = toReview.filter((f) => f.status === "draft" && (edits[f.id] ?? f.body).trim()).length;
     await act("confirmAll", async () => {
       for (const id of dirtyIds) await api(`/api/emails/${id}`, { method: "PATCH", body: { body: edits[id] } });
-      await api("/api/followups/confirm", { body: { ids: "all" } });
-    }, `${plural(n, "follow-up")} confirmed`);
+      await api("/api/followups/confirm", { body: { ids: "all", day: effDay } });
+    }, `${plural(n, "follow-up")} confirmed for ${dayWord}`);
   }
 
   const w = data?.settings;
+  // once today's window has ended, "today" already means tomorrow's window
+  const todayOpen = w ? pktNowMin() < hmToMin(w.windowEnd) : true;
+  const effDay: SendDay = todayOpen ? sendDay : "today";
+  const dayWord = effDay === "tomorrow" || !todayOpen ? "tomorrow" : "today";
   const lineupCount = data?.mailboxes.reduce((n, m) => n + m.entries.length, 0) ?? 0;
 
   return (
@@ -105,13 +117,16 @@ export default function FollowupsPage() {
                 <div className="toolbar">
                   <span className="text-2">{plural(toReview.length, "follow-up")} to review{dirtyIds.length ? ` · ${dirtyIds.length} edited` : ""}</span>
                   <span className="grow" />
+                  {todayOpen
+                    ? <Segmented label="Send" value={sendDay} onChange={setSendDay} items={[{ key: "today", label: `Today, until ${w.windowEnd}` }, { key: "tomorrow", label: `Tomorrow ${w.windowStart}–${w.windowEnd}` }]} />
+                    : <span className="muted small-text">Today’s window is over · sends tomorrow {w.windowStart}–{w.windowEnd}</span>}
                   <Button variant="primary" icon="check" pending={pend.is("confirmAll")} disabled={!toReview.some((f) => f.status === "draft" && (edits[f.id] ?? f.body).trim())} onClick={confirmAll}>
                     Confirm all{dirtyIds.length ? " (saves edits)" : ""}
                   </Button>
                 </div>
               )}
               {toReview.map((f) => (
-                <FollowupCard key={f.id} f={f} act={act} pend={pend} body={edits[f.id] ?? f.body}
+                <FollowupCard key={f.id} f={f} act={act} pend={pend} day={effDay} dayWord={dayWord} body={edits[f.id] ?? f.body}
                   onBody={(b) => setEdits((e) => ({ ...e, [f.id]: b }))} onSaved={() => setEdits(({ [f.id]: _, ...e }) => e)} />
               ))}
               {toReview.length === 0 && <div className="card"><EmptyState icon="check" title="Nothing to review">Drafted follow-ups appear here each morning, or when you press Prepare now.</EmptyState></div>}
@@ -121,7 +136,7 @@ export default function FollowupsPage() {
           {view === "scheduled" && (
             waiting.length === 0 ? <div className="card"><EmptyState icon="clock" title="Nothing scheduled">Confirmed follow-ups wait here until their send time.</EmptyState></div> : (
               <>
-                <p className="muted small-text">Confirmed follow-ups go out at random times in the sending window. With a hard cap, extras move to the next day; unsent ones are cancelled when the first email turns 8 days old.</p>
+                <p className="muted small-text">Confirmed follow-ups go out at random times in the sending window, today or tomorrow as chosen when confirming. To move one, send it back to review and confirm it again. With a hard cap, extras move to the next day; unsent ones are cancelled when the first email turns 8 days old.</p>
                 <div className="card table-card"><div className="table-scroll free">
                   <table>
                     <thead><tr><th>Lead</th><th>Mailbox</th><th>Send at</th><th>Message</th><th /></tr></thead>
@@ -250,7 +265,7 @@ function LineupTable({ m, act, pend }: { m: MailboxLineup; act: Act; pend: Pend 
   );
 }
 
-function FollowupCard({ f, act, pend, body, onBody, onSaved }: { f: Followup; act: Act; pend: Pend; body: string; onBody: (b: string) => void; onSaved: () => void }) {
+function FollowupCard({ f, act, pend, day, dayWord, body, onBody, onSaved }: { f: Followup; act: Act; pend: Pend; day: SendDay; dayWord: string; body: string; onBody: (b: string) => void; onSaved: () => void }) {
   const dirty = body !== f.body;
   const busy = ["save", "regen", "confirm", "discard", "remove"].some((k) => pend.is(`${k}:${f.id}`));
   const head = (
@@ -283,7 +298,7 @@ function FollowupCard({ f, act, pend, body, onBody, onSaved }: { f: Followup; ac
         <div className="row">
           {dirty && <Button size="sm" pending={pend.is(`save:${f.id}`)} disabled={busy} onClick={async () => { if (await act(`save:${f.id}`, () => api(`/api/emails/${f.id}`, { method: "PATCH", body: { body } }), "Edits saved")) onSaved(); }}>Save</Button>}
           <Button size="sm" variant="primary" icon="check" pending={pend.is(`confirm:${f.id}`)} disabled={!body.trim() || busy}
-            onClick={async () => { if (await act(`confirm:${f.id}`, async () => { if (dirty) await api(`/api/emails/${f.id}`, { method: "PATCH", body: { body } }); await api("/api/followups/confirm", { body: { ids: [f.id] } }); }, `Confirmed · ${f.lead_org}`)) onSaved(); }}>Confirm</Button>
+            onClick={async () => { if (await act(`confirm:${f.id}`, async () => { if (dirty) await api(`/api/emails/${f.id}`, { method: "PATCH", body: { body } }); await api("/api/followups/confirm", { body: { ids: [f.id], day } }); }, `Confirmed for ${dayWord} · ${f.lead_org}`)) onSaved(); }}>Confirm</Button>
         </div>
       </div>
     </div>

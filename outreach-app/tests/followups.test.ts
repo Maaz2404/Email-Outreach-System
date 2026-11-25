@@ -16,6 +16,7 @@ delete process.env.SHEET_ID;
 for (const k of Object.keys(process.env)) if (/_API_KEY$|^LLM_/.test(k)) delete process.env[k];
 
 const { all, get, run } = await import("../lib/db.ts");
+const { pktDayStart } = await import("../lib/schedule.ts");
 const { createMailbox, updateMailbox } = await import("../lib/mailboxes.ts");
 const { createCampaign, setCampaignMailboxes, manualFollowup, setState } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
@@ -107,6 +108,17 @@ test("Follow-up module: Line-up → prepare → confirm → send in thread, with
     const pktMin = ((new Date(s.scheduled_at).getTime() + 5 * 3_600_000) % DAY) / 60_000;
     assert.ok(pktMin >= 13 * 60 && pktMin <= 22 * 60, `in the 13:00-22:00 PKT window (${s.scheduled_at})`);
   }
+
+  // confirming for tomorrow lands in tomorrow's window, never today's
+  const [one] = all<{ id: number }>("SELECT id FROM emails WHERE kind = 'followup' AND status = 'scheduled' ORDER BY id LIMIT 1");
+  fu.unconfirmFollowup(one.id);
+  const now = new Date();
+  assert.equal(fu.confirmFollowups([one.id], now, "tomorrow"), 1);
+  const t = get<{ scheduled_at: string }>("SELECT scheduled_at FROM emails WHERE id = ?", one.id)!;
+  const tomorrowStart = pktDayStart(now).getTime() + DAY;
+  assert.ok(Date.parse(t.scheduled_at) >= tomorrowStart + 13 * 3_600_000 && Date.parse(t.scheduled_at) <= tomorrowStart + 22 * 3_600_000, `tomorrow 13:00-22:00 PKT (${t.scheduled_at})`);
+  fu.unconfirmFollowup(one.id);
+  assert.equal(fu.confirmFollowups([one.id]), 1);
 
   // archiving the Campaign doesn't stop Follow-ups
   setState(cid, "archive");

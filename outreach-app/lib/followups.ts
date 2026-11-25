@@ -8,7 +8,7 @@ import { chat } from "./llm.ts";
 import { rootOf, senderFirstName } from "./campaigns.ts";
 import { isSuppressed } from "./suppression.ts";
 import { dayUsage } from "./dailyLimit.ts";
-import { DAY_MS, nextWindow, pktDateKey, pktMinutes, randomTimes } from "./schedule.ts";
+import { DAY_MS, nextWindow, pktDateKey, pktMinutes, randomTimes, tomorrowWindow } from "./schedule.ts";
 import { followupSettings, followupWindow, getSetting, setSetting } from "./settings.ts";
 
 /** A first email joins the Line-up 3 days after it was sent... */
@@ -282,12 +282,17 @@ export function regenerateFollowup(id: number): void {
 
 // ---- Confirming ----
 
-/** Confirm drafts: each Mailbox's spread at random times over what is left of the sending window. */
-export function confirmFollowups(ids: number[] | "all", now: Date = new Date()): number {
+export type SendDay = "today" | "tomorrow";
+
+/**
+ * Confirm drafts: each Mailbox's spread at random times over what is left of the sending window
+ * ("today": the rest of today's window, or tomorrow's once it has ended), or over tomorrow's whole window.
+ */
+export function confirmFollowups(ids: number[] | "all", now: Date = new Date(), day: SendDay = "today"): number {
   const drafts = all<EmailRow>("SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND body != '' ORDER BY id")
     .filter((e) => ids === "all" || ids.includes(e.id));
   const { startMin, endMin } = followupWindow();
-  const win = nextWindow(now, startMin, endMin);
+  const win = day === "tomorrow" ? tomorrowWindow(now, startMin, endMin) : nextWindow(now, startMin, endMin);
   const byMailbox = new Map<number, number[]>();
   for (const d of drafts) byMailbox.set(d.mailbox_id!, [...(byMailbox.get(d.mailbox_id!) ?? []), d.id]);
   tx(() => {
