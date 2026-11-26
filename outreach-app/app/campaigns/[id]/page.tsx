@@ -302,6 +302,8 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
 // ---------- queue ----------
 
 function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url: string; act: Act; pend: Pend; onScheduled: () => void }) {
+  const waiting = queue.filter((e) => e.status === "confirmed").length;
+  const scheduled = queue.length - waiting;
   const groups = useMemo(() => {
     const sorted = [...queue].sort((a, b) => (a.scheduled_at ?? "~").localeCompare(b.scheduled_at ?? "~"));
     const g: { day: string; items: Email[] }[] = [];
@@ -315,7 +317,7 @@ function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url
   }, [queue]);
   return (
     <>
-      <Scheduler campaignUrl={url} count={queue.length} onScheduled={onScheduled} />
+      <Scheduler campaignUrl={url} waiting={waiting} scheduled={scheduled} onScheduled={onScheduled} />
       {queue.length === 0 ? (
         <div className="card"><EmptyState icon="clock" title="Nothing queued">Confirm drafts and they wait here until you schedule them.</EmptyState></div>
       ) : groups.map((g) => (
@@ -357,26 +359,28 @@ function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url
 
 type Warning = { email: string; perDay: number; limit: number; others: number; hardCap: number | null };
 
-function Scheduler({ campaignUrl, count, onScheduled }: { campaignUrl: string; count: number; onScheduled: () => void }) {
+function Scheduler({ campaignUrl, waiting, scheduled, onScheduled }: { campaignUrl: string; waiting: number; scheduled: number; onScheduled: () => void }) {
   const now = useMemo(() => new Date(), []);
   const [start, setStart] = useState(toLocalInput(new Date(now.getTime() + 5 * 60_000)));
   const [end, setEnd] = useState(toLocalInput(new Date(now.getTime() + 4 * 3600_000)));
+  const [also, setAlso] = useState(false);
   const [warnings, setWarnings] = useState<Warning[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [modalErr, setModalErr] = useState<string | null>(null);
   const tz = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
   const s = new Date(start).getTime(), e = new Date(end).getTime();
+  const count = waiting + (also ? scheduled : 0);
   const invalid = isNaN(s) || isNaN(e) ? "Pick both times." : e <= s ? "The end must be after the start." : e < Date.now() ? "The end is in the past." : null;
 
   async function go(force: boolean) {
-    if (invalid || busy) return;
+    if (invalid || busy || count === 0) return;
     setBusy(true);
     setModalErr(null);
     try {
-      const r = await api<{ applied: boolean; warnings: Warning[] }>(`${campaignUrl}/schedule`, { body: { start: new Date(start).toISOString(), end: new Date(end).toISOString(), force } });
+      const r = await api<{ applied: boolean; warnings: Warning[]; count: number; status?: string }>(`${campaignUrl}/schedule`, { body: { start: new Date(start).toISOString(), end: new Date(end).toISOString(), force, includeScheduled: also } });
       if (!r.applied) { setWarnings(r.warnings); return; }
       setWarnings(null);
-      toast.success(`${plural(count, "email")} scheduled · campaign is live`);
+      toast.success(`${plural(r.count, "email")} scheduled · ${r.status === "paused" ? "campaign is still paused" : "campaign is live"}`);
       onScheduled();
     } catch (err) {
       if (force) setModalErr((err as Error).message); else toast.error((err as Error).message);
@@ -388,7 +392,7 @@ function Scheduler({ campaignUrl, count, onScheduled }: { campaignUrl: string; c
   return (
     <div className="card card-pad mb-3">
       <div className="row between mb-3">
-        <div><h3>Schedule sending</h3><div className="card-sub">Emails go out at random times between these two moments. Rescheduling reshuffles every unsent email.</div></div>
+        <div><h3>Schedule sending</h3><div className="card-sub">Emails go out at random times between these two moments. Only emails still waiting for a time are moved; ones already scheduled keep theirs.</div></div>
       </div>
       <div className="scheduler">
         <Field label="From" htmlFor="sch-s"><input id="sch-s" type="datetime-local" value={start} onChange={(ev) => setStart(ev.target.value)} /></Field>
@@ -396,13 +400,20 @@ function Scheduler({ campaignUrl, count, onScheduled }: { campaignUrl: string; c
         <Button variant="primary" icon="send" pending={busy && !warnings} disabled={count === 0 || !!invalid} onClick={() => go(false)}>Schedule {count ? plural(count, "email") : ""}</Button>
         <span className="muted small-text" style={{ paddingBottom: 8 }}>Times in {tz}</span>
       </div>
+      {scheduled > 0 && (
+        <label className="check-label mt-3">
+          <input type="checkbox" checked={also} onChange={(ev) => setAlso(ev.target.checked)} />
+          Also give new times to the {plural(scheduled, "email")} that {scheduled === 1 ? "is" : "are"} already scheduled
+        </label>
+      )}
+      {waiting === 0 && scheduled > 0 && !also && <div className="muted small-text mt-2">Every queued email already has a time. Tick the box above to move them.</div>}
       {invalid && count > 0 && <div className="small-text mt-2" style={{ color: "var(--warn)" }}>{invalid}</div>}
       {warnings && (
         <Modal title="High daily volume" onClose={() => setWarnings(null)} busy={busy}
           footer={<><Button onClick={() => setWarnings(null)} disabled={busy}>Change the period</Button><Button variant="primary" pending={busy} onClick={() => go(true)}>Schedule anyway</Button></>}>
           <ErrorBar error={modalErr} />
           {warnings.map((w) => (
-            <p key={w.email} className="dialog-text"><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>{w.others ? ` (including ${w.others} already queued from other campaigns)` : ""}, above its Daily limit of {w.limit}.{" "}
+            <p key={w.email} className="dialog-text"><strong>{w.email}</strong> would need about <strong>{w.perDay}/day</strong>{w.others ? ` (including ${w.others} already scheduled on it)` : ""}, above its Daily limit of {w.limit}.{" "}
               {w.hardCap && w.perDay > w.hardCap
                 ? <>Its Hard cap is {w.hardCap}, so anything past that moves to the following days and the campaign finishes after the period end.</>
                 : <>{w.hardCap ? `Its Hard cap of ${w.hardCap} is above that` : "It has no Hard cap"}, so it will send that many. Extend the period or add mailboxes to stay under.</>}</p>

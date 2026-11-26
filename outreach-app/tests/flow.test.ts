@@ -146,6 +146,46 @@ test("full send → follow-up → reply / OOO / bounce flow", async () => {
   assert.equal(get("SELECT 1 FROM replies WHERE message_id = '<own@x>'"), undefined);
 });
 
+test("Scheduling only times the emails that have no time yet", () => {
+  const mb = createMailbox({ email: "maaz@incremental.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const cid = createCampaign("Incremental");
+  setCampaignMailboxes(cid, [mb]);
+  const a = seedEmail(cid, "i1@lead.test", "lead.test|i1");
+  const b = seedEmail(cid, "i2@lead.test", "lead.test|i2");
+  assert.equal(confirm(cid, "all"), 2);
+  const firstStart = new Date(Date.now() + 3_600_000);
+  const firstEnd = new Date(Date.now() + 7_200_000);
+  assert.ok(schedule(cid, firstStart.toISOString(), firstEnd.toISOString(), true).applied);
+  const timeOf = (id: number) => get<{ scheduled_at: string }>("SELECT scheduled_at FROM emails WHERE id = ?", id)!.scheduled_at;
+  const [aTime, bTime] = [timeOf(a), timeOf(b)];
+
+  // a new confirmed email joins the queue later on
+  const c = seedEmail(cid, "i3@lead.test", "lead.test|i3");
+  run("UPDATE emails SET status = 'confirmed', mailbox_id = ? WHERE id = ?", mb, c);
+  const laterStart = new Date(Date.now() + 86_400_000);
+  const laterEnd = new Date(laterStart.getTime() + 3_600_000);
+  const r2 = schedule(cid, laterStart.toISOString(), laterEnd.toISOString(), true);
+  assert.ok(r2.applied);
+  assert.equal(r2.count, 1, "only the email with no time is scheduled");
+  assert.equal(timeOf(a), aTime, "an already scheduled email keeps its time");
+  assert.equal(timeOf(b), bTime);
+  const cTime = Date.parse(timeOf(c));
+  assert.ok(cTime >= laterStart.getTime() && cTime <= laterEnd.getTime(), "the new one lands in the new period");
+  const period = getCampaign(cid);
+  assert.ok(Date.parse(period.period_start!) <= firstStart.getTime() && Date.parse(period.period_end!) >= laterEnd.getTime() - 1000, "the period widens instead of being replaced");
+
+  // nothing left without a time: refuses rather than reshuffling
+  assert.throws(() => schedule(cid, laterStart.toISOString(), laterEnd.toISOString(), true), /already scheduled/);
+
+  // scheduling never unpauses
+  run("UPDATE campaigns SET status = 'paused' WHERE id = ?", cid);
+  const r3 = schedule(cid, laterStart.toISOString(), laterEnd.toISOString(), true, true);
+  assert.equal(r3.count, 3, "includeScheduled moves everything");
+  assert.equal(r3.status, "paused");
+  assert.equal(getCampaign(cid).status, "paused");
+  assert.notEqual(timeOf(a), aTime);
+});
+
 test("Discard all drafts, and forgetting deleted Leads", () => {
   const cid = createCampaign("Discard");
   seedEmail(cid, "d1@lead.test", "lead.test|d1");

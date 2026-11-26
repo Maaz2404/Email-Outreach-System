@@ -282,11 +282,12 @@ export function unconfirm(emailId: number): void {
 }
 
 /**
- * Give every confirmed (and not-yet-sent scheduled) first email a random time inside the period,
- * per Mailbox. Returns warnings instead of applying when a Mailbox would average more than its
- * Daily limit per day (the sender would push the excess past the period end).
+ * Give first emails without a time yet a random time inside the period, per Mailbox. Emails that
+ * are already scheduled keep their time unless `includeScheduled` is set. Returns warnings instead
+ * of applying when a Mailbox would average more than its Daily limit per day (the sender would push
+ * the excess past the period end).
  */
-export function schedule(campaignId: number, startIso: string, endIso: string, force: boolean) {
+export function schedule(campaignId: number, startIso: string, endIso: string, force: boolean, includeScheduled = false) {
   const c = getCampaign(campaignId);
   if (c.status === "archived") throw new Error("Campaign is archived");
   const start = new Date(startIso);
@@ -297,10 +298,15 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
 
   const mailboxes = campaignMailboxIds(campaignId);
   const pending = all<{ id: number; mailbox_id: number | null }>(
-    "SELECT id, mailbox_id FROM emails WHERE campaign_id = ? AND kind = 'first' AND status IN ('confirmed','scheduled') ORDER BY id",
+    `SELECT id, mailbox_id FROM emails WHERE campaign_id = ? AND kind = 'first'
+       AND status IN ('confirmed'${includeScheduled ? ",'scheduled'" : ""}) ORDER BY id`,
     campaignId,
   );
-  if (pending.length === 0) throw new Error("Nothing to schedule: confirm some Drafts first.");
+  if (pending.length === 0) {
+    throw new Error(includeScheduled
+      ? "Nothing to schedule: confirm some Drafts first."
+      : "Nothing waiting for a time: every queued email is already scheduled.");
+  }
 
   // any email whose Mailbox left the campaign gets a new one
   const orphans = pending.filter((p) => p.mailbox_id === null || !mailboxes.includes(p.mailbox_id));
@@ -314,12 +320,13 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   const effectiveStart = new Date(Math.max(start.getTime(), Date.now()));
   const limitOf = (m: number) => get<{ daily_limit: number }>("SELECT daily_limit FROM mailboxes WHERE id = ?", m)?.daily_limit ?? 30;
   const capOf = (m: number) => get<{ hard_cap: number | null }>("SELECT hard_cap FROM mailboxes WHERE id = ?", m)?.hard_cap ?? null;
-  // the Daily limit is per Mailbox, so emails other Campaigns already have queued on it in this period count too
-  const fromOthers = (m: number) => get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM emails WHERE mailbox_id = ? AND campaign_id != ? AND kind = 'first'
+  // the Daily limit is per Mailbox, so anything else already queued on it in this period counts too
+  const batch = new Set(pending.map((p) => p.id));
+  const fromOthers = (m: number) => all<{ id: number }>(
+    `SELECT id FROM emails WHERE mailbox_id = ? AND kind = 'first'
        AND status = 'scheduled' AND scheduled_at >= ? AND scheduled_at <= ?`,
-    m, campaignId, effectiveStart.toISOString(), end.toISOString(),
-  )!.n;
+    m, effectiveStart.toISOString(), end.toISOString(),
+  ).filter((r) => !batch.has(r.id)).length;
   const others = new Map([...byMailbox.keys()].map((m) => [m, fromOthers(m)]));
   const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length + others.get(m)!])), effectiveStart, end, limitOf).map((w) => ({
     ...w,
@@ -329,14 +336,21 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   }));
   if (warnings.length && !force) return { applied: false, warnings, count: pending.length };
 
+  // a Campaign keeps its overall span: a later batch widens the period instead of replacing it
+  const later = (a: string | null, b: Date) => (a && Date.parse(a) > b.getTime() ? a : b.toISOString());
+  const earlier = (a: string | null, b: Date) => (a && Date.parse(a) < b.getTime() ? a : b.toISOString());
+  const periodStart = earlier(c.period_start, effectiveStart);
+  const periodEnd = later(c.period_end, end);
+  // scheduling never unpauses: a paused Campaign stays paused until Resume
+  const status = c.status === "paused" ? "paused" : "running";
   tx(() => {
     for (const [mb, ids] of byMailbox) {
       const times = randomTimes(ids.length, effectiveStart, end);
       ids.forEach((id, i) => run("UPDATE emails SET mailbox_id = ?, status = 'scheduled', scheduled_at = ?, last_error = NULL WHERE id = ?", mb, times[i].toISOString(), id));
     }
-    run("UPDATE campaigns SET status = 'running', period_start = ?, period_end = ? WHERE id = ?", effectiveStart.toISOString(), end.toISOString(), campaignId);
+    run("UPDATE campaigns SET status = ?, period_start = ?, period_end = ? WHERE id = ?", status, periodStart, periodEnd, campaignId);
   });
-  return { applied: true, warnings, count: pending.length };
+  return { applied: true, warnings, count: pending.length, status };
 }
 
 export function setState(campaignId: number, action: "pause" | "resume" | "archive"): void {
