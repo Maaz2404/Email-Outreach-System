@@ -14,11 +14,11 @@ trap 'rm -rf "$STAGE"' EXIT
 # --- server env: from .env.local, with server paths ---
 ENV_LOCAL="$APP/.env.local"
 [ -f "$ENV_LOCAL" ] || { echo "Missing $ENV_LOCAL"; exit 1; }
-SA_PATH=$(grep -E '^GOOGLE_SERVICE_ACCOUNT_FILE=' "$ENV_LOCAL" | cut -d= -f2- || true)
+SA_PATH=$(grep -E '^GOOGLE_SERVICE_ACCOUNT_FILE=' "$ENV_LOCAL" | cut -d= -f2- | tr -d '\r' || true)
 if [ -n "$SA_PATH" ]; then
   (cd "$APP" && cp "$SA_PATH" "$STAGE/sa.json")
 fi
-grep -vE '^(DATA_DIR|GOOGLE_SERVICE_ACCOUNT_FILE|DISABLE_SCHEDULER)=' "$ENV_LOCAL" > "$STAGE/env"
+grep -vE '^(DATA_DIR|GOOGLE_SERVICE_ACCOUNT_FILE|DISABLE_SCHEDULER)=' "$ENV_LOCAL" | tr -d '\r' > "$STAGE/env"
 {
   echo "DATA_DIR=/var/lib/outreach"
   [ -f "$STAGE/sa.json" ] && echo "GOOGLE_SERVICE_ACCOUNT_FILE=/etc/outreach/sa.json"
