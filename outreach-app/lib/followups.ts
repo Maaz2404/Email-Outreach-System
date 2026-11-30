@@ -338,6 +338,15 @@ export function unconfirmFollowup(id: number): void {
 
 // ---- Expiry and the daily run ----
 
+/**
+ * A Follow-up is never 'confirmed': the Follow-up module confirms it straight into its sending
+ * window. Anything stuck there (an older Campaign bug confirmed Follow-up drafts by mistake) goes
+ * back to review instead of waiting for a time nothing would ever give it.
+ */
+export function repairFollowups(): number {
+  return run("UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE kind = 'followup' AND status = 'confirmed'").changes;
+}
+
 /** Cancel prepared Follow-ups still unsent once their first email is 8 days old. */
 export function expireFollowups(now: Date = new Date()): number {
   const cutoff = new Date(now.getTime() - EXPIRE_AT_MS).toISOString();

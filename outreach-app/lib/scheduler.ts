@@ -3,7 +3,7 @@ import { all, type MailboxRow } from "./db.ts";
 import { recoverInterrupted, sendDue } from "./sender.ts";
 import { pollMailbox } from "./replies.ts";
 import { flushSheetWrites } from "./sheetSync.ts";
-import { expireFollowups, runDailyPreparation } from "./followups.ts";
+import { expireFollowups, repairFollowups, runDailyPreparation } from "./followups.ts";
 
 const TICK_MS = 15_000;
 const g = globalThis as unknown as { __outreachScheduler?: { startedAt: string; lastTick: string | null; lastError: string | null } };
@@ -35,6 +35,8 @@ async function tick() {
 
     const expired = expireFollowups();
     if (expired) console.log(`[followups] ${expired} expired`);
+    const repaired = repairFollowups();
+    if (repaired) console.log(`[followups] ${repaired} back to review`);
     const prepared = await runDailyPreparation();
     if (prepared !== null) console.log(`[followups] daily preparation: ${prepared} drafted`);
     state.lastError = null;

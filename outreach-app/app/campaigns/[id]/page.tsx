@@ -180,8 +180,10 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
     const next = nextAfter(cur.id);
     const ok = await act(`confirm:${cur.id}`, async () => {
       if (dirty) await api(`/api/emails/${cur.id}`, { method: "PATCH", body: { subject: edit.subject, body: edit.body } });
-      await api(`${url}/confirm`, { body: { ids: [cur.id] } });
-    }, `Confirmed · ${cur.lead_org}`);
+      // A Follow-up is confirmed by the Follow-up module: it takes its time in the sending window there.
+      if (cur.kind === "followup") await api("/api/followups/confirm", { body: { ids: [cur.id], day: "today" } });
+      else await api(`${url}/confirm`, { body: { ids: [cur.id] } });
+    }, cur.kind === "followup" ? `Confirmed · ${cur.lead_org} · follow-up scheduled` : `Confirmed · ${cur.lead_org}`);
     if (ok) setSel(next);
   }
   async function discardCur() {
@@ -197,8 +199,14 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
   }
   async function confirmAll() {
     if (!(await saveEdits())) return;
-    const n = drafts.filter((d) => d.status === "draft" && d.body).length;
-    await act("confirmAll", () => api(`${url}/confirm`, { body: {} }), `${plural(n, "draft")} confirmed`);
+    const ready = drafts.filter((d) => d.status === "draft" && d.body);
+    const firsts = ready.filter((d) => d.kind === "first").map((d) => d.id);
+    const followups = ready.filter((d) => d.kind === "followup").map((d) => d.id);
+    await act("confirmAll", async () => {
+      if (firsts.length) await api(`${url}/confirm`, { body: { ids: firsts } });
+      // Follow-ups are confirmed into the Follow-up module's sending window, first emails wait for Schedule.
+      if (followups.length) await api("/api/followups/confirm", { body: { ids: followups, day: "today" } });
+    }, `${plural(ready.length, "draft")} confirmed`);
   }
   async function discardAll() {
     const ok = await confirmDialog({ tone: "danger", title: `Discard all ${plural(drafts.length, "draft")}?`, body: "Every draft in this campaign is deleted, including ones still being written. Confirmed and scheduled emails aren’t touched. This can’t be undone.", confirmLabel: "Discard all" });
@@ -302,8 +310,9 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
 // ---------- queue ----------
 
 function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url: string; act: Act; pend: Pend; onScheduled: () => void }) {
-  const waiting = queue.filter((e) => e.status === "confirmed").length;
-  const scheduled = queue.length - waiting;
+  // Schedule sending only times first emails; a Follow-up already got its time from the Follow-up module.
+  const waiting = queue.filter((e) => e.kind === "first" && e.status === "confirmed").length;
+  const scheduled = queue.filter((e) => e.kind === "first" && e.status !== "confirmed").length;
   const groups = useMemo(() => {
     const sorted = [...queue].sort((a, b) => (a.scheduled_at ?? "~").localeCompare(b.scheduled_at ?? "~"));
     const g: { day: string; items: Email[] }[] = [];
@@ -346,6 +355,10 @@ function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url
                   {e.kind === "first" && e.status !== "sending" && (
                     <Button size="sm" variant="ghost" icon="undo" title="Back to drafts" aria-label="Back to drafts" pending={pend.is(`unconfirm:${e.id}`)}
                       onClick={() => act(`unconfirm:${e.id}`, () => api(`/api/emails/${e.id}/unconfirm`, { body: {} }), "Moved back to drafts")} />
+                  )}
+                  {e.kind === "followup" && e.status === "scheduled" && (
+                    <Button size="sm" variant="ghost" icon="undo" title="Back to review" aria-label="Back to review" pending={pend.is(`unconfirm:${e.id}`)}
+                      onClick={() => act(`unconfirm:${e.id}`, () => api(`/api/followups/${e.id}`, { body: { action: "unconfirm" } }), "Moved back to review")} />
                   )}
                 </div>
               </div>

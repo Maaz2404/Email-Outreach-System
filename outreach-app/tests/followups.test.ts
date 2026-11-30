@@ -18,7 +18,7 @@ for (const k of Object.keys(process.env)) if (/_API_KEY$|^LLM_/.test(k)) delete 
 const { all, get, run } = await import("../lib/db.ts");
 const { pktDayStart, pktDateKey } = await import("../lib/schedule.ts");
 const { createMailbox, updateMailbox } = await import("../lib/mailboxes.ts");
-const { createCampaign, setCampaignMailboxes, manualFollowup, setState } = await import("../lib/campaigns.ts");
+const { createCampaign, setCampaignMailboxes, manualFollowup, setState, confirm } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
 const { addSuppression } = await import("../lib/suppression.ts");
 const fu = await import("../lib/followups.ts");
@@ -174,6 +174,36 @@ test("Follow-up module: Line-up → prepare → confirm → send in thread, with
   const over = overDailyLimit(all("SELECT id, email, daily_limit, hard_cap FROM mailboxes WHERE id = ?", mb), new Date());
   assert.equal(over.length, 1);
   assert.ok(over[0].planned > over[0].limit);
+});
+
+test("a Campaign never confirms a Follow-up, and stuck ones go back to review", () => {
+  const mb = createMailbox({ email: "maaz@guard.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const cid = createCampaign("Guard");
+  setCampaignMailboxes(cid, [mb]);
+  const first = sentFirst(cid, mb, "guard@lead.test", 4);
+
+  // a prepared Follow-up draft sits in the same Campaign's Drafts list
+  const fuid = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, prepared)
+     VALUES (?, ?, 'followup', ?, 'Agencies', 'lead.test|guard@lead.test', 'Org', 'guard', 'guard@lead.test', 'Re: quick one', 'bumping this', 'draft', 1)`,
+    cid, mb, first,
+  ).lastInsertRowid;
+  const firstDraft = run(
+    `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, to_addr, subject, body, status)
+     VALUES (?, 'first', 'Agencies', 'lead.test|new@lead.test', 'new@lead.test', 's', 'b', 'draft')`,
+    cid,
+  ).lastInsertRowid;
+
+  // confirming the Campaign only takes the first email; the Follow-up stays a Draft for its own module
+  assert.equal(confirm(cid, "all"), 1);
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", firstDraft)!.status, "confirmed");
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", fuid)!.status, "draft");
+
+  // one left 'confirmed' by an older build never gets a time: the scheduler puts it back for review
+  run("UPDATE emails SET status = 'confirmed', scheduled_at = NULL WHERE id = ?", fuid);
+  assert.equal(fu.repairFollowups(), 1);
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", fuid)!.status, "draft");
+  assert.equal(fu.repairFollowups(), 0);
 });
 
 test("removal, restore, expiry and the daily 10:00 run", async () => {

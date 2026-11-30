@@ -266,8 +266,11 @@ export function retryFailed(emailId: number): void {
 export function confirm(campaignId: number, ids: number[] | "all"): number {
   const mailboxes = campaignMailboxIds(campaignId);
   if (mailboxes.length === 0) throw new Error("Pick at least one Mailbox for this campaign first.");
+  // Follow-ups belong to the Follow-up module (ADR 0003): it confirms them straight into its own
+  // sending window. A Campaign only ever confirms first emails, so a Follow-up draft can never be
+  // left 'confirmed' with no time and no scheduler to pick it up.
   const drafts = all<{ id: number }>(
-    "SELECT id FROM emails WHERE campaign_id = ? AND status = 'draft' AND body != '' AND subject != '' ORDER BY id",
+    "SELECT id FROM emails WHERE campaign_id = ? AND kind = 'first' AND status = 'draft' AND body != '' AND subject != '' ORDER BY id",
     campaignId,
   ).map((r) => r.id).filter((id) => ids === "all" || ids.includes(id));
   return tx(() => {
