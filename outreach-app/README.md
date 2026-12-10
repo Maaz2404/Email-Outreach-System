@@ -92,6 +92,7 @@ The Docker files (`Dockerfile`, `deploy/docker-compose.yml`, `.github/workflows/
 - **Replies:**
   - The first inbox poll looks back 14 days.
   - A message from an address we emailed (checked in the app's own history first, then the sheet's `email_sent` across all tabs) is a Reply. It ticks `email_reply` and cancels pending follow-ups.
+  - A reply is also matched by its thread headers (`In-Reply-To` / `References` against the `Message-ID` we stored), so a person answering from a different address or domain still counts.
   - Out-of-office replies tick nothing.
   - Not-interested replies and bounces are added to the Suppression list.
   - A message from another person at the same company domain is flagged for review.

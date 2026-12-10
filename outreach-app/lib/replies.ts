@@ -2,7 +2,7 @@
 import type { ParsedMail } from "mailparser";
 import { all, get, run, PENDING_STATUSES, type EmailRow, type MailboxRow, type ReplyRow } from "./db.ts";
 import { fetchNewInbox } from "./mail.ts";
-import { bouncedRecipients, isAutoReply, isBounce, type InboundView } from "./inboundDetect.ts";
+import { bouncedRecipients, isAutoReply, isBounce, threadMessageIds, type InboundView } from "./inboundDetect.ts";
 import { FREE_MAIL_DOMAINS, emailDomain, normalizeEmail } from "./leadIdentity.ts";
 import { addSuppression } from "./suppression.ts";
 import { queueLeadUpdate } from "./sheetSync.ts";
@@ -27,6 +27,8 @@ function view(p: ParsedMail): InboundView {
     subject: p.subject ?? "",
     text: p.text ?? "",
     headers,
+    inReplyTo: p.inReplyTo ?? null,
+    references: p.references ?? null,
   };
 }
 
@@ -49,6 +51,20 @@ function fromSheet(l: EmailedLead): LeadRef {
 
 function latestSentTo(addr: string): EmailRow | undefined {
   return get<EmailRow>("SELECT * FROM emails WHERE to_addr = ? AND status IN ('sent','bounced') ORDER BY sent_at DESC LIMIT 1", addr);
+}
+
+/**
+ * The sent email this message is a reply to, by thread headers. A person often replies
+ * from another address at a different domain (dr.richard@seekershealth.com replying to
+ * richard@seekerscentre.com), which the address match would miss entirely.
+ */
+function threadSent(v: InboundView): EmailRow | undefined {
+  const ids = threadMessageIds(v);
+  if (!ids.length) return undefined;
+  return get<EmailRow>(
+    `SELECT * FROM emails WHERE message_id IN (${ids.map(() => "?").join(",")}) AND status IN ('sent','bounced') ORDER BY sent_at DESC LIMIT 1`,
+    ...ids,
+  );
 }
 
 async function sheetIndex(): Promise<Map<string, EmailedLead>> {
@@ -122,7 +138,7 @@ export async function processInbound(mb: MailboxRow, p: ParsedMail, uid: number,
     return;
   }
 
-  const sent = latestSentTo(v.from);
+  const sent = threadSent(v) ?? latestSentTo(v.from);
   let ref: LeadRef | null = sent ? fromEmail(sent) : null;
   if (!ref) {
     const hit = (await sheetIndex()).get(v.from);

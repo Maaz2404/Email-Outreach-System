@@ -132,6 +132,14 @@ test("full send → follow-up → reply / OOO / bounce flow", async () => {
   await processInbound(mbRow, await raw(`From: C <c@lead.test>\nTo: maaz@synconnekt.test\nSubject: Re: x\nMessage-ID: <rep1@lead.test>\n\nyes`), 3, own);
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM replies WHERE message_id = '<rep1@lead.test>'")!.n, 1);
 
+  // a reply from another address at a different domain still matches through the thread headers
+  const aFirst = get<{ id: number; message_id: string }>("SELECT id, message_id FROM emails WHERE to_addr = 'a@lead.test' AND kind = 'first'")!;
+  await processInbound(mbRow, await raw(`From: Dr X <dr.x@other-domain.test>\nTo: maaz@synconnekt.test\nSubject: Re: Hatem, a quick chat\nMessage-ID: <rep2@other-domain.test>\nIn-Reply-To: ${aFirst.message_id}\nReferences: ${aFirst.message_id}\n\nSounds good!`), 7, own);
+  const threaded = get<{ kind: string; email_id: number }>("SELECT * FROM replies WHERE message_id = '<rep2@other-domain.test>'")!;
+  assert.equal(threaded.kind, "reply");
+  assert.equal(threaded.email_id, aFirst.id, "matched to the email we sent, not the sender address");
+  assert.ok(all<{ updates: string }>("SELECT updates FROM sheet_writes WHERE lead_key = 'lead.test|0'").some((w) => w.updates.includes("email_reply")));
+
   // someone else at the same company domain is flagged, not counted
   await processInbound(mbRow, await raw(`From: Boss <boss@lead.test>\nTo: maaz@synconnekt.test\nSubject: hello\nMessage-ID: <flag1@lead.test>\n\nwho are you`), 4, own);
   assert.equal(get<{ kind: string }>("SELECT kind FROM replies WHERE message_id = '<flag1@lead.test>'")!.kind, "flagged");

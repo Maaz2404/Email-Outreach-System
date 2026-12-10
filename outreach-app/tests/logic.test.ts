@@ -6,7 +6,7 @@ import {
   assignEqually, randomTimes, dailyVolumeWarnings, nextRetryAt, pktDayStart, pktDateKey, pktMinutes, parseHm, nextWindow, mayAddSend,
 } from "../lib/schedule.ts";
 import { orderLineup, fitRank } from "../lib/followups.ts";
-import { isBounce, bouncedRecipients, isAutoReply, type InboundView } from "../lib/inboundDetect.ts";
+import { isBounce, bouncedRecipients, isAutoReply, threadMessageIds, type InboundView } from "../lib/inboundDetect.ts";
 import { extractJson, buildDraftMessages } from "../lib/prompts.ts";
 
 test("lead identity ignores protocol, www, path and case", () => {
@@ -137,6 +137,12 @@ test("auto-reply detection", () => {
   assert.ok(isAutoReply(v({ headers: new Map([["auto-submitted", "auto-replied"]]) })));
   assert.ok(isAutoReply(v({ subject: "Out of Office: back Monday" })));
   assert.ok(!isAutoReply(v({ headers: new Map([["auto-submitted", "no"]]), subject: "Re: hi" })));
+});
+
+test("thread ids come from In-Reply-To then References, deduped", () => {
+  assert.deepEqual(threadMessageIds(v({ inReplyTo: "<a@x>" })), ["<a@x>"]);
+  assert.deepEqual(threadMessageIds(v({ inReplyTo: "<a@x>", references: ["<b@x>", "<a@x>"] })), ["<a@x>", "<b@x>"]);
+  assert.deepEqual(threadMessageIds(v({})), []);
 });
 
 test("extractJson survives code fences, prose and braces inside strings", () => {

@@ -6,6 +6,15 @@ export interface InboundView {
   text: string;
   headers: Map<string, string>; // lower-cased header names
   contentType?: string;
+  inReplyTo?: string | null;
+  references?: string | string[] | null;
+}
+
+/** Message-IDs this mail replies to (In-Reply-To first, then References), deduped. */
+export function threadMessageIds(m: InboundView): string[] {
+  const refs = !m.references ? [] : Array.isArray(m.references) ? m.references : [m.references];
+  const ids = [m.inReplyTo ?? "", ...refs].map((s) => s.trim()).filter(Boolean);
+  return [...new Set(ids)];
 }
 
 export function isBounce(m: InboundView): boolean {
