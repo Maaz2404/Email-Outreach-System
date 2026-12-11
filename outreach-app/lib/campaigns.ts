@@ -76,17 +76,54 @@ export function campaignMailboxIds(id: number): number[] {
   return all<{ mailbox_id: number }>("SELECT mailbox_id FROM campaign_mailboxes WHERE campaign_id = ? ORDER BY mailbox_id", id).map((r) => r.mailbox_id);
 }
 
+export function campaignMailboxWeights(id: number): Map<number, number> {
+  return new Map(
+    all<{ mailbox_id: number; weight: number }>("SELECT mailbox_id, weight FROM campaign_mailboxes WHERE campaign_id = ? ORDER BY mailbox_id", id)
+      .map((r) => [r.mailbox_id, r.weight]),
+  );
+}
+
 /** A Mailbox can serve any number of Campaigns; its Daily limit is shared across all of them. */
-export function setCampaignMailboxes(id: number, mailboxIds: number[]): void {
+export function setCampaignMailboxes(id: number, mailboxIds: number[], weights?: Record<number, number> | Map<number, number>): void {
   const c = getCampaign(id);
   if (c.status === "archived") throw new Error("Campaign is archived");
+  const uniqueIds = [...new Set(mailboxIds)];
+  const existingWeights = campaignMailboxWeights(id);
+  const weightOf = (m: number): number => {
+    const raw = weights instanceof Map ? weights.get(m) : weights?.[m];
+    if (raw === undefined) return existingWeights.get(m) ?? 1;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1) throw new Error("Split weights must be positive whole numbers");
+    return n;
+  };
+  const resolved = uniqueIds.map((m) => [m, weightOf(m)] as const);
   tx(() => {
-    const removed = campaignMailboxIds(id).filter((m) => !mailboxIds.includes(m));
+    const removed = campaignMailboxIds(id).filter((m) => !uniqueIds.includes(m));
     run("DELETE FROM campaign_mailboxes WHERE campaign_id = ?", id);
-    for (const m of mailboxIds) run("INSERT INTO campaign_mailboxes (campaign_id, mailbox_id) VALUES (?, ?)", id, m);
+    for (const [m, w] of resolved) run("INSERT INTO campaign_mailboxes (campaign_id, mailbox_id, weight) VALUES (?, ?, ?)", id, m, w);
     // first emails on a removed Mailbox move to the remaining ones (follow-ups can't change Mailbox)
-    for (const m of removed) moveFirstEmails(id, m, mailboxIds);
+    for (const m of removed) moveFirstEmails(id, m, uniqueIds);
+    // rebalance confirmed (not yet scheduled) first emails to match the updated split
+    if (uniqueIds.length > 0) rebalanceConfirmed(id);
   });
+}
+
+function rebalanceConfirmed(campaignId: number): void {
+  const mailboxes = campaignMailboxIds(campaignId);
+  if (mailboxes.length === 0) return;
+  const confirmed = all<{ id: number }>(
+    "SELECT id FROM emails WHERE campaign_id = ? AND kind = 'first' AND status = 'confirmed' ORDER BY id",
+    campaignId,
+  ).map((r) => r.id);
+  if (confirmed.length === 0) return;
+  const rows = all<{ mailbox_id: number; n: number }>(
+    "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND mailbox_id IS NOT NULL AND status NOT IN ('cancelled','draft','generating','confirmed') GROUP BY mailbox_id",
+    campaignId,
+  );
+  const existing = new Map(mailboxes.map((id) => [id, 0]));
+  for (const r of rows) if (existing.has(r.mailbox_id)) existing.set(r.mailbox_id, r.n);
+  const assign = assignEqually(confirmed, mailboxes, existing, campaignMailboxWeights(campaignId));
+  for (const [emailId, mb] of assign) run("UPDATE emails SET mailbox_id = ? WHERE id = ?", mb, emailId);
 }
 
 function moveFirstEmails(campaignId: number, fromMailbox: number, targets: number[]): number {
@@ -98,7 +135,7 @@ function moveFirstEmails(campaignId: number, fromMailbox: number, targets: numbe
     run("UPDATE emails SET mailbox_id = NULL, status = 'confirmed', scheduled_at = NULL WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(pending));
     return pending.length;
   }
-  const assign = assignEqually(pending, targets, mailboxLoad(campaignId, targets));
+  const assign = assignEqually(pending, targets, mailboxLoad(campaignId, targets), campaignMailboxWeights(campaignId));
   for (const [emailId, mb] of assign) run("UPDATE emails SET mailbox_id = ? WHERE id = ?", mb, emailId);
   return pending.length;
 }
@@ -274,7 +311,7 @@ export function confirm(campaignId: number, ids: number[] | "all"): number {
     campaignId,
   ).map((r) => r.id).filter((id) => ids === "all" || ids.includes(id));
   return tx(() => {
-    const assign = assignEqually(drafts, mailboxes, mailboxLoad(campaignId, mailboxes));
+    const assign = assignEqually(drafts, mailboxes, mailboxLoad(campaignId, mailboxes), campaignMailboxWeights(campaignId));
     for (const [id, mb] of assign) run("UPDATE emails SET status = 'confirmed', mailbox_id = ? WHERE id = ?", mb, id);
     return drafts.length;
   });
@@ -313,7 +350,7 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
 
   // any email whose Mailbox left the campaign gets a new one
   const orphans = pending.filter((p) => p.mailbox_id === null || !mailboxes.includes(p.mailbox_id));
-  const reassigned = orphans.length ? assignEqually(orphans.map((o) => o.id), mailboxes, mailboxLoad(campaignId, mailboxes)) : new Map();
+  const reassigned = orphans.length ? assignEqually(orphans.map((o) => o.id), mailboxes, mailboxLoad(campaignId, mailboxes), campaignMailboxWeights(campaignId)) : new Map();
   const byMailbox = new Map<number, number[]>();
   for (const p of pending) {
     const mb = reassigned.get(p.id) ?? p.mailbox_id!;
@@ -412,5 +449,10 @@ export function campaignDetail(id: number) {
      WHERE e.campaign_id = ? AND e.status != 'cancelled' ORDER BY COALESCE(e.scheduled_at, e.created_at), e.id`,
     id,
   );
-  return { campaign: { ...c, model_emails: JSON.parse(c.model_emails || "[]") as string[] }, mailboxIds: campaignMailboxIds(id), emails };
+  return {
+    campaign: { ...c, model_emails: JSON.parse(c.model_emails || "[]") as string[] },
+    mailboxIds: campaignMailboxIds(id),
+    mailboxWeights: Object.fromEntries(campaignMailboxWeights(id)),
+    emails,
+  };
 }

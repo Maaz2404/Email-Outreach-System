@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
 CREATE TABLE IF NOT EXISTS campaign_mailboxes (
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id),
+  weight INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (campaign_id, mailbox_id)
 );
 CREATE TABLE IF NOT EXISTS emails (
@@ -132,6 +133,7 @@ function migrate(d: DatabaseSync): void {
   add("emails", "deferrals", "INTEGER NOT NULL DEFAULT 0");
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
+  add("campaign_mailboxes", "weight", "INTEGER NOT NULL DEFAULT 1");
   // ADR 0003: per-Campaign follow-up settings were replaced by the Follow-up module.
   for (const col of ["followup_brief", "followup_wait_days", "followup_max", "auto_followups"])
     if (cols("campaigns").has(col)) d.exec(`ALTER TABLE campaigns DROP COLUMN ${col}`);

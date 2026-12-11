@@ -2,20 +2,37 @@
 
 export type Rand = () => number;
 
-/** Assign each email to the Mailbox with the fewest emails so far (equal split). */
+/**
+ * Assign each email across Mailboxes according to their positive integer weights (default equal).
+ * Uses exact integer deficit against target share so e.g. 60:40 across 10 emails gives 6 and 4,
+ * whether confirmed in one batch or one by one.
+ */
 export function assignEqually(
   emailIds: number[],
   mailboxIds: number[],
   existingCounts: Map<number, number> = new Map(),
+  weights?: Map<number, number>,
 ): Map<number, number> {
   if (mailboxIds.length === 0) throw new Error("Campaign has no Mailboxes");
+  const w = new Map(mailboxIds.map((m) => [m, Math.max(1, Math.round(weights?.get(m) ?? 1))]));
+  const totalWeight = [...w.values()].reduce((a, b) => a + b, 0);
   const counts = new Map(mailboxIds.map((m) => [m, existingCounts.get(m) ?? 0]));
+  let totalAssigned = [...counts.values()].reduce((a, b) => a + b, 0);
   const out = new Map<number, number>();
   for (const id of emailIds) {
+    const nextTotal = totalAssigned + 1;
     let best = mailboxIds[0];
-    for (const m of mailboxIds) if ((counts.get(m) ?? 0) < (counts.get(best) ?? 0)) best = m;
+    let bestScore = nextTotal * w.get(best)! - (counts.get(best) ?? 0) * totalWeight;
+    for (const m of mailboxIds) {
+      const score = nextTotal * w.get(m)! - (counts.get(m) ?? 0) * totalWeight;
+      if (score > bestScore) {
+        best = m;
+        bestScore = score;
+      }
+    }
     out.set(id, best);
     counts.set(best, (counts.get(best) ?? 0) + 1);
+    totalAssigned = nextTotal;
   }
   return out;
 }

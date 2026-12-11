@@ -49,6 +49,30 @@ test("assignEqually splits evenly and fills the emptiest mailbox first", () => {
   assert.equal([...out.entries()][0][1], 20);
 });
 
+test("assignEqually honours weighted splits (60:40 and 3-way) in batches or one-by-one", () => {
+  const weights = new Map([[10, 60], [20, 40]]);
+  const batch = assignEqually([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [10, 20], new Map(), weights);
+  const batchCounts = [...batch.values()].reduce((m, v) => m.set(v, (m.get(v) ?? 0) + 1), new Map<number, number>());
+  assert.equal(batchCounts.get(10), 6);
+  assert.equal(batchCounts.get(20), 4);
+
+  // one-by-one produces the exact same 6:4 split
+  const running = new Map<number, number>();
+  for (let id = 1; id <= 10; id++) {
+    const mb = assignEqually([id], [10, 20], running, weights).get(id)!;
+    running.set(mb, (running.get(mb) ?? 0) + 1);
+  }
+  assert.equal(running.get(10), 6);
+  assert.equal(running.get(20), 4);
+
+  // 3-way 70:20:10 split across 10 emails -> 7, 2, 1
+  const three = assignEqually([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 3], new Map(), new Map([[1, 70], [2, 20], [3, 10]]));
+  const threeCounts = [...three.values()].reduce((m, v) => m.set(v, (m.get(v) ?? 0) + 1), new Map<number, number>());
+  assert.equal(threeCounts.get(1), 7);
+  assert.equal(threeCounts.get(2), 2);
+  assert.equal(threeCounts.get(3), 1);
+});
+
 test("randomTimes stays inside the period, is ordered and never collides", () => {
   const start = new Date("2026-11-20T09:00:00Z");
   const end = new Date("2026-11-20T12:00:00Z");

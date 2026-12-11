@@ -20,7 +20,7 @@ interface Email {
   subject: string; body: string; status: string; scheduled_at: string | null; sent_at: string | null; last_error: string | null;
   mailbox_id: number | null; mailbox_email: string | null; replied: number; attempts: number; deferrals: number;
 }
-interface Detail { campaign: Campaign; mailboxIds: number[]; emails: Email[] }
+interface Detail { campaign: Campaign; mailboxIds: number[]; mailboxWeights: Record<number, number>; emails: Email[] }
 interface Mailbox extends MailboxUsage { label: string; last_error: string | null; campaigns: { id: number; name: string }[] }
 
 type View = "drafts" | "queue" | "sent" | "settings";
@@ -127,8 +127,8 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
       <div hidden={view !== "settings"}>
         <div className="grid2">
           <BriefEditor campaign={c} onSaved={(d) => setData(d)} />
-          <MailboxPicker campaignId={c.id} selected={data.mailboxIds} mailboxes={mbData?.mailboxes ?? null} disabled={c.status === "archived"} busy={pend.is("mailboxes")}
-            onChange={(ids) => act("mailboxes", async () => { setData(await api<Detail>(url, { method: "PATCH", body: { mailboxIds: ids } })); await reloadMb(); })}
+          <MailboxPicker campaignId={c.id} selected={data.mailboxIds} weights={data.mailboxWeights ?? {}} mailboxes={mbData?.mailboxes ?? null} disabled={c.status === "archived"} busy={pend.is("mailboxes")}
+            onChange={(ids, mailboxWeights, done) => act("mailboxes", async () => { setData(await api<Detail>(url, { method: "PATCH", body: { mailboxIds: ids, mailboxWeights } })); await reloadMb(); }, done)}
             onReassign={(mid) => act(`reassign:${mid}`, () => api(`${url}/reassign`, { body: { mailboxId: mid } }), "Emails moved to the other mailboxes")}
             reassigning={(mid) => pend.is(`reassign:${mid}`)} />
         </div>
@@ -604,14 +604,61 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
   );
 }
 
-function MailboxPicker({ campaignId, selected, mailboxes, disabled, busy, onChange, onReassign, reassigning }: {
-  campaignId: number; selected: number[]; mailboxes: Mailbox[] | null; disabled: boolean; busy: boolean;
-  onChange: (ids: number[]) => void; onReassign: (id: number) => void; reassigning: (id: number) => boolean;
+function equalPercentages(ids: number[]): Record<number, number> {
+  if (ids.length === 0) return {};
+  const base = Math.floor(100 / ids.length);
+  const rem = 100 - base * ids.length;
+  return Object.fromEntries(ids.map((id, i) => [id, base + (i < rem ? 1 : 0)]));
+}
+
+function toPercentages(ids: number[], weights: Record<number, number>): Record<number, number> {
+  if (ids.length === 0) return {};
+  const raw = ids.map((id) => Math.max(1, Number(weights[id] ?? 1)));
+  const sum = raw.reduce((a, b) => a + b, 0);
+  if (sum === 100) return Object.fromEntries(ids.map((id, i) => [id, raw[i]]));
+  const exact = raw.map((w) => (w * 100) / sum);
+  const floored = exact.map((x) => Math.max(1, Math.floor(x)));
+  let diff = 100 - floored.reduce((a, b) => a + b, 0);
+  const order = exact.map((x, i) => ({ i, frac: x - Math.floor(x) })).sort((a, b) => b.frac - a.frac);
+  for (let k = 0; diff > 0; k++) { floored[order[k % order.length].i]++; diff--; }
+  for (let k = order.length - 1; diff < 0; k--) {
+    const idx = order[((k % order.length) + order.length) % order.length].i;
+    if (floored[idx] > 1) { floored[idx]--; diff++; }
+  }
+  return Object.fromEntries(ids.map((id, i) => [id, floored[i]]));
+}
+
+function MailboxPicker({ campaignId, selected, weights, mailboxes, disabled, busy, onChange, onReassign, reassigning }: {
+  campaignId: number; selected: number[]; weights: Record<number, number>; mailboxes: Mailbox[] | null; disabled: boolean; busy: boolean;
+  onChange: (ids: number[], weights?: Record<number, number>, done?: string) => void; onReassign: (id: number) => void; reassigning: (id: number) => boolean;
 }) {
+  const basePct = useMemo(() => toPercentages(selected, weights), [selected, weights]);
+  const [draftPct, setDraftPct] = useState<Record<number, number>>(basePct);
+  const syncKey = useMemo(() => selected.map((id) => `${id}:${basePct[id] ?? 0}`).join(","), [selected, basePct]);
+  useEffect(() => { setDraftPct(basePct); }, [syncKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const showSplit = selected.length >= 2;
+  const totalPct = selected.reduce((sum, id) => sum + (Number(draftPct[id]) || 0), 0);
+  const splitValid = selected.every((id) => Number.isInteger(draftPct[id]) && draftPct[id] >= 1) && totalPct === 100;
+  const splitDirty = showSplit && selected.some((id) => draftPct[id] !== basePct[id]);
+  const eqPct = useMemo(() => equalPercentages(selected), [selected]);
+  const isEqual = showSplit && selected.every((id) => draftPct[id] === eqPct[id]);
+
+  function setPct(id: number, raw: string) {
+    const v = raw === "" ? 0 : Math.max(0, Math.min(99, Math.trunc(Number(raw) || 0)));
+    setDraftPct((prev) => {
+      if (selected.length === 2 && v >= 1 && v <= 99) {
+        const other = selected.find((x) => x !== id)!;
+        return { ...prev, [id]: v, [other]: 100 - v };
+      }
+      return { ...prev, [id]: v };
+    });
+  }
+
   return (
     <div className="card" style={{ alignSelf: "start" }}>
       <div className="card-head">
-        <div><h3>Sending mailboxes</h3><div className="card-sub">Leads are split equally across the ticked mailboxes. Limits are shared across campaigns.</div></div>
+        <div><h3>Sending mailboxes</h3><div className="card-sub">Choose sending mailboxes and how leads are split across them. Limits are shared across campaigns.</div></div>
         {busy && <Spinner />}
       </div>
       <div className="card-body stack">
@@ -624,10 +671,24 @@ function MailboxPicker({ campaignId, selected, mailboxes, disabled, busy, onChan
             <div key={m.id} className="stack" style={{ gap: 8, paddingBottom: 12, borderBottom: "1px solid var(--border)" }}>
               <div className="row between" style={{ flexWrap: "nowrap" }}>
                 <label className="check-label" style={{ minWidth: 0 }}>
-                  <input type="checkbox" checked={on} disabled={disabled || busy} onChange={() => onChange(on ? selected.filter((x) => x !== m.id) : [...selected, m.id])} />
+                  <input type="checkbox" checked={on} disabled={disabled || busy} onChange={() => {
+                    const nextIds = on ? selected.filter((x) => x !== m.id) : [...selected, m.id];
+                    onChange(nextIds, equalPercentages(nextIds));
+                  }} />
                   <Avatar name={m.email} size={22} round /><span className="truncate">{m.email}</span>
                 </label>
-                <Badge value={m.status} />
+                <div className="row tight" style={{ flexWrap: "nowrap" }}>
+                  {on && showSplit && (
+                    <label className="row tight" style={{ flexWrap: "nowrap", gap: 4 }}>
+                      <input type="number" min={1} max={99} step={1} value={draftPct[m.id] || ""} disabled={disabled || busy}
+                        aria-label={`Split percentage for ${m.email}`}
+                        onChange={(e) => setPct(m.id, e.target.value)}
+                        style={{ width: 58, padding: "3px 6px", textAlign: "right" }} />
+                      <span className="muted small-text">%</span>
+                    </label>
+                  )}
+                  <Badge value={m.status} />
+                </div>
               </div>
               <UsageLine m={m} />
               {elsewhere.length > 0 && <div className="muted small-text">Also used by {elsewhere.join(", ")}</div>}
@@ -641,6 +702,18 @@ function MailboxPicker({ campaignId, selected, mailboxes, disabled, busy, onChan
             </div>
           );
         })}
+        {showSplit && (
+          <div className="row between" style={{ gap: 8 }}>
+            <span className="small-text" style={{ color: splitValid ? "var(--text-3)" : "var(--warn)" }}>
+              Split total: <strong>{totalPct}%</strong>{!splitValid && " (must add up to 100%)"}
+            </span>
+            <div className="row tight">
+              {!isEqual && <Button size="sm" variant="ghost" disabled={disabled || busy} onClick={() => setDraftPct(eqPct)}>Equal</Button>}
+              {splitDirty && <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDraftPct(basePct)}>Revert</Button>}
+              {splitDirty && <Button size="sm" variant="primary" disabled={disabled || busy || !splitValid} onClick={() => onChange(selected, draftPct, "Mailbox split saved")}>Save split</Button>}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

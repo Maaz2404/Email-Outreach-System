@@ -209,3 +209,22 @@ test("Discard all drafts, and forgetting deleted Leads", () => {
   assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", kept)!.status, "cancelled");
   assert.equal(get("SELECT 1 FROM sheet_writes WHERE lead_key = 'lead.test|d3'"), undefined);
 });
+
+test("Weighted mailbox split (60:40) and changing split anytime", () => {
+  const mbA = createMailbox({ email: "split-a@test.local", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const mbB = createMailbox({ email: "split-b@test.local", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const cid = createCampaign("SplitTest");
+  setCampaignMailboxes(cid, [mbA, mbB], { [mbA]: 60, [mbB]: 40 });
+
+  for (let i = 0; i < 10; i++) seedEmail(cid, `s${i}@lead.test`, `lead.test|s${i}`);
+  assert.equal(confirm(cid, "all"), 10);
+  const countByMb = () => Object.fromEntries(
+    all<{ mailbox_id: number; n: number }>("SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? GROUP BY mailbox_id", cid)
+      .map((r) => [r.mailbox_id, r.n]),
+  );
+  assert.deepEqual(countByMb(), { [mbA]: 6, [mbB]: 4 }, "60:40 split over 10 drafts -> 6 and 4");
+
+  // changing split anytime rebalances confirmed (unscheduled) emails immediately
+  setCampaignMailboxes(cid, [mbA, mbB], { [mbA]: 80, [mbB]: 20 });
+  assert.deepEqual(countByMb(), { [mbA]: 8, [mbB]: 2 }, "updating to 80:20 rebalances confirmed emails to 8 and 2");
+});
