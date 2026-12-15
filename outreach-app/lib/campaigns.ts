@@ -7,6 +7,9 @@ import { isSuppressed } from "./suppression.ts";
 import { assignEqually, dailyVolumeWarnings, randomTimes } from "./schedule.ts";
 import { buildDraftMessages, extractJson, type DraftingBrief } from "./prompts.ts";
 import { chat } from "./llm.ts";
+import { copyCampaignAttachments, listCampaignAttachments } from "./attachments.ts";
+import { businessWindows, DEFAULT_FALLBACK_TZ, randomTimesInWindows, resolveTimezone } from "./timezone.ts";
+import { campaignAbStats } from "./stats.ts";
 
 export function senderFirstName(): string {
   return process.env.SENDER_FIRST_NAME || "Maaz";
@@ -18,7 +21,39 @@ export function getCampaign(id: number): CampaignRow {
   return c;
 }
 
-export function briefOf(c: CampaignRow): DraftingBrief {
+export function parseVariantB(c: CampaignRow): DraftingBrief {
+  const base: DraftingBrief = {
+    method: c.method,
+    personalisation: c.personalisation,
+    who_am_i: c.who_am_i,
+    offer: c.offer,
+    cta: c.cta,
+    example_email: c.example_email,
+    subject_guide: c.subject_guide,
+    example_subject: c.example_subject,
+    model_emails: JSON.parse(c.model_emails || "[]"),
+  };
+  if (!c.variant_b) return base;
+  try {
+    const raw = JSON.parse(c.variant_b) as Partial<DraftingBrief>;
+    return {
+      method: raw.method === "example" ? "example" : raw.method === "four_step" ? "four_step" : base.method,
+      personalisation: typeof raw.personalisation === "string" ? raw.personalisation : base.personalisation,
+      who_am_i: typeof raw.who_am_i === "string" ? raw.who_am_i : base.who_am_i,
+      offer: typeof raw.offer === "string" ? raw.offer : base.offer,
+      cta: typeof raw.cta === "string" ? raw.cta : base.cta,
+      example_email: typeof raw.example_email === "string" ? raw.example_email : base.example_email,
+      subject_guide: typeof raw.subject_guide === "string" ? raw.subject_guide : base.subject_guide,
+      example_subject: typeof raw.example_subject === "string" ? raw.example_subject : base.example_subject,
+      model_emails: Array.isArray(raw.model_emails) ? raw.model_emails.map(String).filter((s) => s.trim()) : base.model_emails,
+    };
+  } catch {
+    return base;
+  }
+}
+
+export function briefOf(c: CampaignRow, variant: "A" | "B" = "A"): DraftingBrief {
+  if (variant === "B" && c.ab_enabled) return parseVariantB(c);
   return {
     method: c.method,
     personalisation: c.personalisation,
@@ -50,17 +85,19 @@ export function createCampaign(name: string, copyFrom?: number): number {
   if (copyFrom === undefined) return run("INSERT INTO campaigns (name) VALUES (?)", name.trim()).lastInsertRowid;
   // Copies the Drafting brief only: Mailboxes, period, status and emails stay with the original.
   const src = getCampaign(copyFrom);
-  return run(
-    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails,
+  const newId = run(
+    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, ab_enabled, variant_b)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails, src.ab_enabled, src.variant_b,
   ).lastInsertRowid;
+  copyCampaignAttachments(copyFrom, newId);
+  return newId;
 }
 
 const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject"] as const;
 
 export function updateCampaign(id: number, patch: Record<string, unknown>): void {
-  getCampaign(id);
+  const c = getCampaign(id);
   for (const k of EDITABLE) {
     if (patch[k] === undefined) continue;
     if (k === "method" && !["four_step", "example"].includes(String(patch[k]))) throw new Error("Invalid method");
@@ -69,6 +106,32 @@ export function updateCampaign(id: number, patch: Record<string, unknown>): void
   if (patch.model_emails !== undefined) {
     const list = (patch.model_emails as unknown[]).map(String).filter((s) => s.trim());
     run("UPDATE campaigns SET model_emails = ? WHERE id = ?", JSON.stringify(list), id);
+  }
+  if (patch.ab_enabled !== undefined) {
+    const on = patch.ab_enabled ? 1 : 0;
+    run("UPDATE campaigns SET ab_enabled = ? WHERE id = ?", on, id);
+    if (on && !c.variant_b && patch.variant_b === undefined) {
+      run("UPDATE campaigns SET variant_b = ? WHERE id = ?", JSON.stringify(briefOf(getCampaign(id), "A")), id);
+    }
+  }
+  if (patch.variant_b !== undefined) {
+    if (patch.variant_b === null) {
+      run("UPDATE campaigns SET variant_b = NULL WHERE id = ?", id);
+    } else if (typeof patch.variant_b === "object") {
+      const vb = patch.variant_b as Partial<DraftingBrief>;
+      const clean: DraftingBrief = {
+        method: vb.method === "example" ? "example" : "four_step",
+        personalisation: String(vb.personalisation ?? ""),
+        who_am_i: String(vb.who_am_i ?? ""),
+        offer: String(vb.offer ?? ""),
+        cta: String(vb.cta ?? ""),
+        example_email: String(vb.example_email ?? ""),
+        subject_guide: String(vb.subject_guide ?? ""),
+        example_subject: String(vb.example_subject ?? ""),
+        model_emails: Array.isArray(vb.model_emails) ? vb.model_emails.map(String).filter((s) => s.trim()) : [],
+      };
+      run("UPDATE campaigns SET variant_b = ? WHERE id = ?", JSON.stringify(clean), id);
+    }
   }
 }
 
@@ -174,7 +237,7 @@ export async function draftLeads(campaignId: number, tab: string, refs: { key: s
   if (c.status === "archived") throw new Error("Campaign is archived");
   const list = await readLeadList(tab, { force: true });
   const rejected: Rejection[] = [];
-  const toCreate: { key: string; row: number; org: string; name: string; to: string }[] = [];
+  const toCreate: { key: string; row: number; org: string; name: string; location: string; to: string }[] = [];
   const seen = new Set<string>();
 
   for (const { key } of refs) {
@@ -193,18 +256,43 @@ export async function draftLeads(campaignId: number, tab: string, refs: { key: s
     if (live) { rejected.push({ key, name, reason: `Already in campaign "${live.name}"` }); continue; }
     if (seen.has(to)) { rejected.push({ key, name, reason: "Duplicate address in this selection" }); continue; }
     seen.add(to);
-    toCreate.push({ key, row: lead.row, org: lead.fields[COL.org] ?? "", name: lead.fields[COL.contact] ?? "", to });
+    toCreate.push({
+      key,
+      row: lead.row,
+      org: lead.fields[COL.org] ?? "",
+      name: lead.fields[COL.contact] ?? "",
+      location: lead.fields["Location"] ?? "",
+      to,
+    });
+  }
+
+  // Assign A/B variants 50/50 when A/B testing is enabled, balanced against existing non-cancelled first emails.
+  let countA = 0;
+  let countB = 0;
+  if (c.ab_enabled) {
+    const counts = all<{ variant: string; n: number }>(
+      "SELECT variant, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND status != 'cancelled' GROUP BY variant",
+      campaignId,
+    );
+    for (const r of counts) {
+      if (r.variant === "B") countB = r.n;
+      else countA = r.n;
+    }
   }
 
   const ids = tx(() =>
-    toCreate.map(
-      (l) =>
-        run(
-          `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, status)
-           VALUES (?, 'first', ?, ?, ?, ?, ?, ?, 'generating')`,
-          campaignId, tab, l.key, l.row, l.org, l.name, l.to,
-        ).lastInsertRowid,
-    ),
+    toCreate.map((l) => {
+      let variant: "A" | "B" = "A";
+      if (c.ab_enabled) {
+        if (countB < countA) { variant = "B"; countB++; }
+        else { variant = "A"; countA++; }
+      }
+      return run(
+        `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, lead_row, lead_org, lead_name, lead_location, variant, to_addr, status)
+         VALUES (?, 'first', ?, ?, ?, ?, ?, ?, ?, ?, 'generating')`,
+        campaignId, tab, l.key, l.row, l.org, l.name, l.location, variant, l.to,
+      ).lastInsertRowid;
+    }),
   );
   void generateDrafts(ids);
   return { created: ids.length, rejected };
@@ -212,6 +300,7 @@ export async function draftLeads(campaignId: number, tab: string, refs: { key: s
 
 let queue: number[] = [];
 let working = false;
+const pendingInstructions = new Map<number, string>();
 
 /** Background LLM generation (keeps HTTP requests short; the UI polls). */
 export async function generateDrafts(ids: number[]): Promise<void> {
@@ -233,11 +322,13 @@ export async function generateDrafts(ids: number[]): Promise<void> {
 async function generateOne(id: number): Promise<void> {
   const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", id);
   if (!e || e.status !== "generating") return;
+  const instruction = pendingInstructions.get(id);
+  pendingInstructions.delete(id);
   const c = getCampaign(e.campaign_id);
   const list = await readLeadList(e.lead_tab);
   const lead = findLead(list, e.lead_key);
   if (!lead) throw new Error("Lead no longer on the sheet");
-  const content = await chat(buildDraftMessages(briefOf(c), lead.fields, senderFirstName()));
+  const content = await chat(buildDraftMessages(briefOf(c, e.variant), lead.fields, senderFirstName(), instruction));
   const out = extractJson<{ subject?: string; body?: string }>(content);
   if (!out?.body) throw new Error("LLM did not return a subject/body JSON");
   run(
@@ -246,11 +337,26 @@ async function generateOne(id: number): Promise<void> {
   );
 }
 
-export function regenerate(emailId: number): void {
+export function regenerate(emailId: number, instruction?: string, variant?: "A" | "B"): void {
   const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", emailId);
   if (!e || !["draft", "confirmed"].includes(e.status) || e.kind !== "first") throw new Error("Only first-email Drafts can be regenerated");
-  run("UPDATE emails SET status = 'generating', mailbox_id = NULL, last_error = NULL WHERE id = ?", emailId);
+  const nextVariant = variant === "A" || variant === "B" ? variant : e.variant;
+  if (instruction?.trim()) pendingInstructions.set(emailId, instruction.trim());
+  else pendingInstructions.delete(emailId);
+  run("UPDATE emails SET status = 'generating', mailbox_id = NULL, variant = ?, last_error = NULL WHERE id = ?", nextVariant, emailId);
   void generateDrafts([emailId]);
+}
+
+export async function getEmailLeadContext(emailId: number): Promise<{ fields: Record<string, string> | null; tab: string; key: string }> {
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", emailId);
+  if (!e) throw new Error("Email not found");
+  try {
+    const list = await readLeadList(e.lead_tab);
+    const lead = findLead(list, e.lead_key);
+    return { fields: lead?.fields ?? null, tab: e.lead_tab, key: e.lead_key };
+  } catch {
+    return { fields: null, tab: e.lead_tab, key: e.lead_key };
+  }
 }
 
 export function updateEmail(emailId: number, patch: { subject?: string; body?: string; to_addr?: string }): void {
@@ -321,13 +427,43 @@ export function unconfirm(emailId: number): void {
   run("UPDATE emails SET status = 'draft', mailbox_id = NULL, scheduled_at = NULL WHERE id = ? AND status IN ('confirmed','scheduled') AND kind = 'first'", emailId);
 }
 
+/** Fill in lead_location from the Google Sheet for older pending drafts that don't have it yet. */
+export async function backfillLeadLocations(campaignId: number): Promise<void> {
+  const missing = all<{ id: number; lead_tab: string; lead_key: string }>(
+    "SELECT id, lead_tab, lead_key FROM emails WHERE campaign_id = ? AND kind = 'first' AND status IN ('confirmed','scheduled') AND lead_location = ''",
+    campaignId,
+  );
+  if (missing.length === 0) return;
+  for (const tab of new Set(missing.map((m) => m.lead_tab))) {
+    try {
+      const list = await readLeadList(tab);
+      for (const m of missing.filter((x) => x.lead_tab === tab)) {
+        const lead = findLead(list, m.lead_key);
+        const loc = (lead?.fields["Location"] ?? "").trim();
+        if (loc) run("UPDATE emails SET lead_location = ? WHERE id = ?", loc, m.id);
+      }
+    } catch { /* sheet unavailable: fall back gracefully */ }
+  }
+}
+
+export interface ScheduleOptions {
+  businessHours?: boolean;
+  fallbackTz?: string;
+}
+
 /**
  * Give first emails without a time yet a random time inside the period, per Mailbox. Emails that
- * are already scheduled keep their time unless `includeScheduled` is set. Returns warnings instead
- * of applying when a Mailbox would average more than its Daily limit per day (the sender would push
- * the excess past the period end).
+ * are already scheduled keep their time unless `includeScheduled` is set. When `businessHours` is
+ * true, each email is placed inside 9:00-17:00 in its lead's resolved local timezone.
  */
-export function schedule(campaignId: number, startIso: string, endIso: string, force: boolean, includeScheduled = false) {
+export function schedule(
+  campaignId: number,
+  startIso: string,
+  endIso: string,
+  force: boolean,
+  includeScheduled = false,
+  options: ScheduleOptions = {},
+) {
   const c = getCampaign(campaignId);
   if (c.status === "archived") throw new Error("Campaign is archived");
   const start = new Date(startIso);
@@ -337,8 +473,8 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   if (end.getTime() < Date.now()) throw new Error("Period is in the past");
 
   const mailboxes = campaignMailboxIds(campaignId);
-  const pending = all<{ id: number; mailbox_id: number | null }>(
-    `SELECT id, mailbox_id FROM emails WHERE campaign_id = ? AND kind = 'first'
+  const pending = all<{ id: number; mailbox_id: number | null; lead_location: string }>(
+    `SELECT id, mailbox_id, lead_location FROM emails WHERE campaign_id = ? AND kind = 'first'
        AND status IN ('confirmed'${includeScheduled ? ",'scheduled'" : ""}) ORDER BY id`,
     campaignId,
   );
@@ -351,10 +487,10 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   // any email whose Mailbox left the campaign gets a new one
   const orphans = pending.filter((p) => p.mailbox_id === null || !mailboxes.includes(p.mailbox_id));
   const reassigned = orphans.length ? assignEqually(orphans.map((o) => o.id), mailboxes, mailboxLoad(campaignId, mailboxes), campaignMailboxWeights(campaignId)) : new Map();
-  const byMailbox = new Map<number, number[]>();
+  const byMailbox = new Map<number, { id: number; lead_location: string }[]>();
   for (const p of pending) {
     const mb = reassigned.get(p.id) ?? p.mailbox_id!;
-    byMailbox.set(mb, [...(byMailbox.get(mb) ?? []), p.id]);
+    byMailbox.set(mb, [...(byMailbox.get(mb) ?? []), { id: p.id, lead_location: p.lead_location }]);
   }
 
   const effectiveStart = new Date(Math.max(start.getTime(), Date.now()));
@@ -368,13 +504,38 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
     m, effectiveStart.toISOString(), end.toISOString(),
   ).filter((r) => !batch.has(r.id)).length;
   const others = new Map([...byMailbox.keys()].map((m) => [m, fromOthers(m)]));
-  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, ids]) => [m, ids.length + others.get(m)!])), effectiveStart, end, limitOf).map((w) => ({
+  const warnings = dailyVolumeWarnings(new Map([...byMailbox].map(([m, items]) => [m, items.length + others.get(m)!])), effectiveStart, end, limitOf).map((w) => ({
     ...w,
     others: others.get(w.mailboxId) ?? 0,
     hardCap: capOf(w.mailboxId),
     email: get<{ email: string }>("SELECT email FROM mailboxes WHERE id = ?", w.mailboxId)?.email ?? String(w.mailboxId),
   }));
   if (warnings.length && !force) return { applied: false, warnings, count: pending.length };
+
+  // Precompute scheduled times before opening the transaction so any business-hours error fails cleanly.
+  const planned: { id: number; mb: number; at: Date }[] = [];
+  const fallbackTz = options.fallbackTz || DEFAULT_FALLBACK_TZ;
+  for (const [mb, items] of byMailbox) {
+    if (!options.businessHours) {
+      const times = randomTimes(items.length, effectiveStart, end);
+      items.forEach((it, i) => planned.push({ id: it.id, mb, at: times[i] }));
+    } else {
+      // Group this mailbox's emails by resolved lead timezone and spread each group inside its 9:00-17:00 local windows.
+      const byTz = new Map<string, number[]>();
+      for (const it of items) {
+        const { tz } = resolveTimezone(it.lead_location, fallbackTz);
+        byTz.set(tz, [...(byTz.get(tz) ?? []), it.id]);
+      }
+      for (const [tz, ids] of byTz) {
+        const wins = businessWindows(effectiveStart, end, tz, 9, 17);
+        if (wins.length === 0) {
+          throw new Error(`No 9:00–17:00 business hours for ${tz} fall inside the chosen period. Widen the period or turn off auto business hours.`);
+        }
+        const times = randomTimesInWindows(ids.length, wins);
+        ids.forEach((id, i) => planned.push({ id, mb, at: times[i] }));
+      }
+    }
+  }
 
   // a Campaign keeps its overall span: a later batch widens the period instead of replacing it
   const later = (a: string | null, b: Date) => (a && Date.parse(a) > b.getTime() ? a : b.toISOString());
@@ -384,9 +545,8 @@ export function schedule(campaignId: number, startIso: string, endIso: string, f
   // scheduling never unpauses: a paused Campaign stays paused until Resume
   const status = c.status === "paused" ? "paused" : "running";
   tx(() => {
-    for (const [mb, ids] of byMailbox) {
-      const times = randomTimes(ids.length, effectiveStart, end);
-      ids.forEach((id, i) => run("UPDATE emails SET mailbox_id = ?, status = 'scheduled', scheduled_at = ?, last_error = NULL WHERE id = ?", mb, times[i].toISOString(), id));
+    for (const p of planned) {
+      run("UPDATE emails SET mailbox_id = ?, status = 'scheduled', scheduled_at = ?, last_error = NULL WHERE id = ?", p.mb, p.at.toISOString(), p.id);
     }
     run("UPDATE campaigns SET status = ?, period_start = ?, period_end = ? WHERE id = ?", status, periodStart, periodEnd, campaignId);
   });
@@ -448,11 +608,21 @@ export function campaignDetail(id: number) {
      FROM emails e LEFT JOIN mailboxes m ON m.id = e.mailbox_id
      WHERE e.campaign_id = ? AND e.status != 'cancelled' ORDER BY COALESCE(e.scheduled_at, e.created_at), e.id`,
     id,
-  );
+  ).map((e) => ({
+    ...e,
+    resolved_tz: e.lead_location ? resolveTimezone(e.lead_location).tz : null,
+  }));
   return {
-    campaign: { ...c, model_emails: JSON.parse(c.model_emails || "[]") as string[] },
+    campaign: {
+      ...c,
+      model_emails: JSON.parse(c.model_emails || "[]") as string[],
+      ab_enabled: Boolean(c.ab_enabled),
+      variant_b: parseVariantB(c),
+    },
     mailboxIds: campaignMailboxIds(id),
     mailboxWeights: Object.fromEntries(campaignMailboxWeights(id)),
+    attachments: listCampaignAttachments(id),
+    abStats: c.ab_enabled || emails.some((e) => e.variant === "B") ? campaignAbStats(id) : [],
     emails,
   };
 }

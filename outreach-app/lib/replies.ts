@@ -200,12 +200,37 @@ export function setReplyCategory(id: number, category: string | null): void {
   applyEffects({ ...r, kind }, category);
 }
 
+export interface ReplyThreadItem {
+  id: number;
+  kind: "first" | "followup";
+  subject: string;
+  body: string;
+  sent_at: string | null;
+}
+
 export function listReplies(filter: "all" | "unreviewed" | "flagged") {
   const where = filter === "flagged" ? "r.kind = 'flagged'" : filter === "unreviewed" ? "r.reviewed = 0" : "1=1";
-  return all<ReplyRow & { mailbox_email: string; campaign_name: string | null }>(
+  const rows = all<ReplyRow & { mailbox_email: string; campaign_name: string | null }>(
     `SELECT r.*, m.email AS mailbox_email, c.name AS campaign_name
      FROM replies r JOIN mailboxes m ON m.id = r.mailbox_id
      LEFT JOIN emails e ON e.id = r.email_id LEFT JOIN campaigns c ON c.id = e.campaign_id
      WHERE ${where} ORDER BY r.received_at DESC LIMIT 300`,
   );
+  return rows.map((r) => {
+    let sent_emails: ReplyThreadItem[] = [];
+    if (r.lead_tab && r.lead_key) {
+      sent_emails = all<ReplyThreadItem>(
+        `SELECT id, kind, subject, body, sent_at FROM emails
+         WHERE lead_tab = ? AND lead_key = ? AND status IN ('sent','bounced')
+         ORDER BY COALESCE(sent_at, created_at), id`,
+        r.lead_tab, r.lead_key,
+      );
+    } else if (r.email_id) {
+      sent_emails = all<ReplyThreadItem>(
+        `SELECT id, kind, subject, body, sent_at FROM emails WHERE id = ?`,
+        r.email_id,
+      );
+    }
+    return { ...r, sent_emails };
+  });
 }

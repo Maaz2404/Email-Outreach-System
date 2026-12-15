@@ -369,13 +369,18 @@ export async function runDailyPreparation(now: Date = new Date()): Promise<numbe
 
 // ---- Review list ----
 
-export type FollowupView = EmailRow & { mailbox_email: string | null; parent_sent_at: string | null };
+export type FollowupView = EmailRow & {
+  mailbox_email: string | null;
+  parent_sent_at: string | null;
+  parent_subject: string | null;
+  parent_body: string | null;
+};
 
 /** Follow-ups waiting for review or sending, plus the last 7 days of sent/failed ones. */
 export function followupReview(now: Date = new Date()): FollowupView[] {
   const since = new Date(now.getTime() - 7 * DAY_MS).toISOString();
   return all<FollowupView>(
-    `SELECT e.*, m.email AS mailbox_email, p.sent_at AS parent_sent_at
+    `SELECT e.*, m.email AS mailbox_email, p.sent_at AS parent_sent_at, p.subject AS parent_subject, p.body AS parent_body
      FROM emails e LEFT JOIN mailboxes m ON m.id = e.mailbox_id LEFT JOIN emails p ON p.id = e.parent_email_id
      WHERE e.kind = 'followup'
        AND (e.status IN ('generating','draft','scheduled','sending') OR (e.status IN ('sent','bounced','failed') AND COALESCE(e.sent_at, e.created_at) >= ?))

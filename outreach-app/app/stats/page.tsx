@@ -3,7 +3,7 @@ import { useData } from "@/components/api";
 import { EmptyState, ErrorBar, PageHeader, Skeleton, Stat } from "@/components/ui";
 
 interface Row { label: string; sent: number; bounced: number; replied: number; positive: number }
-interface Stats { byCampaign: Row[]; byMailbox: Row[]; byKind: Row[]; total: Row[]; preApp: { replied: number; positive: number } }
+interface Stats { byCampaign: Row[]; byMailbox: Row[]; byKind: Row[]; byVariant?: Row[]; total: Row[]; preApp: { replied: number; positive: number } }
 
 const pct = (n: number, d: number) => (d ? `${((n / d) * 100).toFixed(1)}%` : "–");
 const rate = (n: number, d: number) => (d ? n / d : 0);
@@ -83,6 +83,7 @@ export default function StatsPage() {
         <div className="stack" style={{ gap: 16 }}>
           <Bars rows={data.byCampaign} />
           <Table title="By campaign" rows={data.byCampaign} />
+          {data.byVariant && data.byVariant.length > 0 && <Table title="By A/B variant" rows={data.byVariant} />}
           <div className="grid2">
             <Table title="By mailbox" rows={data.byMailbox} />
             <Table title="By email type" rows={data.byKind} />

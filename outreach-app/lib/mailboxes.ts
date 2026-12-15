@@ -45,6 +45,7 @@ export interface MailboxInput {
   separate_imap?: boolean;
   imap_username?: string | null;
   imap_password?: string | null;
+  signature?: string;
   save_to_sent?: boolean | number;
   daily_limit?: number;
   followup_share?: number;
@@ -91,10 +92,10 @@ export function createMailbox(i: MailboxInput): number {
   const l = limits(i);
   const imapCreds = resolveImapCredentials(i);
   return run(
-    `INSERT INTO mailboxes (label, email, display_name, smtp_host, smtp_port, smtp_secure, imap_host, imap_port, username, password_enc, imap_username, imap_password_enc, save_to_sent, daily_limit, followup_share, hard_cap)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO mailboxes (label, email, display_name, smtp_host, smtp_port, smtp_secure, imap_host, imap_port, username, password_enc, imap_username, imap_password_enc, signature, save_to_sent, daily_limit, followup_share, hard_cap)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     i.label || email, email, i.display_name || "Maaz Ahmad", i.smtp_host!, Number(i.smtp_port ?? 465), i.smtp_secure === false || i.smtp_secure === 0 ? 0 : 1,
-    i.imap_host!, Number(i.imap_port ?? 993), i.username || email, encrypt(i.password), imapCreds.imap_username, imapCreds.imap_password_enc, i.save_to_sent ? 1 : 0,
+    i.imap_host!, Number(i.imap_port ?? 993), i.username || email, encrypt(i.password), imapCreds.imap_username, imapCreds.imap_password_enc, (i.signature ?? "").trim(), i.save_to_sent ? 1 : 0,
     l.daily_limit, l.followup_share, l.hard_cap,
   ).lastInsertRowid;
 }
@@ -115,13 +116,14 @@ export function updateMailbox(id: number, i: MailboxInput): void {
     password_enc: i.password ? encrypt(i.password) : mb.password_enc,
     imap_username: imapCreds.imap_username,
     imap_password_enc: imapCreds.imap_password_enc,
+    signature: i.signature === undefined ? mb.signature : i.signature.trim(),
     save_to_sent: i.save_to_sent === undefined ? mb.save_to_sent : i.save_to_sent ? 1 : 0,
     ...limits(i, mb),
   };
   const imapChanged = next.imap_host !== mb.imap_host || next.imap_port !== mb.imap_port || next.imap_username !== mb.imap_username;
   run(
-    `UPDATE mailboxes SET label=?, display_name=?, smtp_host=?, smtp_port=?, smtp_secure=?, imap_host=?, imap_port=?, username=?, password_enc=?, imap_username=?, imap_password_enc=?, save_to_sent=?, daily_limit=?, followup_share=?, hard_cap=?${imapChanged ? ", imap_uidvalidity=NULL, imap_last_uid=NULL" : ""} WHERE id=?`,
-    next.label, next.display_name, next.smtp_host, next.smtp_port, next.smtp_secure, next.imap_host, next.imap_port, next.username, next.password_enc, next.imap_username, next.imap_password_enc, next.save_to_sent, next.daily_limit, next.followup_share, next.hard_cap, id,
+    `UPDATE mailboxes SET label=?, display_name=?, smtp_host=?, smtp_port=?, smtp_secure=?, imap_host=?, imap_port=?, username=?, password_enc=?, imap_username=?, imap_password_enc=?, signature=?, save_to_sent=?, daily_limit=?, followup_share=?, hard_cap=?${imapChanged ? ", imap_uidvalidity=NULL, imap_last_uid=NULL" : ""} WHERE id=?`,
+    next.label, next.display_name, next.smtp_host, next.smtp_port, next.smtp_secure, next.imap_host, next.imap_port, next.username, next.password_enc, next.imap_username, next.imap_password_enc, next.signature, next.save_to_sent, next.daily_limit, next.followup_share, next.hard_cap, id,
   );
 }
 

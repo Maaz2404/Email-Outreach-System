@@ -4,9 +4,13 @@ import { api, fmtDate, fmtRel, useData, useMedia, usePending } from "@/component
 import { Avatar } from "@/components/avatar";
 import { Badge, Button, EmptyState, ErrorBar, PageHeader, Segmented, SkeletonCards, toast } from "@/components/ui";
 
+interface ThreadEmail {
+  id: number; kind: "first" | "followup"; subject: string; body: string; sent_at: string | null;
+}
 interface Reply {
   id: number; kind: "reply" | "bounce" | "flagged"; from_addr: string; subject: string; body_text: string; received_at: string;
   category: string | null; category_source: string | null; reviewed: number; lead_org: string | null; mailbox_email: string; campaign_name: string | null;
+  sent_emails?: ThreadEmail[];
 }
 const CATEGORIES: [string, string][] = [
   ["interested", "Interested"], ["not_now", "Not now"], ["not_interested", "Not interested"],
@@ -54,6 +58,24 @@ export default function RepliesPage() {
           {cur.reviewed ? "Mark unreviewed" : "Mark reviewed"}
         </Button>
       </div>
+      {cur.sent_emails && cur.sent_emails.length > 0 && (
+        <details className="mt-4" style={{ background: "var(--surface-2)", borderRadius: "var(--r-sm)", padding: "10px 12px" }}>
+          <summary className="small-text" style={{ cursor: "pointer", fontWeight: 550 }}>
+            Original thread ({cur.sent_emails.length} sent {cur.sent_emails.length === 1 ? "email" : "emails"})
+          </summary>
+          <div className="stack mt-3" style={{ gap: 10 }}>
+            {cur.sent_emails.map((s) => (
+              <div key={s.id} style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                <div className="row between small-text muted" style={{ marginBottom: 4 }}>
+                  <span><strong>{s.kind === "followup" ? "Follow-up" : "First email"}</strong> · {s.subject || "(no subject)"}</span>
+                  <span>{fmtDate(s.sent_at)}</span>
+                </div>
+                <div className="email-body" style={{ marginTop: 4 }}>{s.body}</div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
       <h3 className="mt-4">{cur.subject || "(no subject)"}</h3>
       <div className="email-body">{cur.body_text}</div>
       <div className="mt-4" style={{ borderTop: "1px solid var(--border)", paddingTop: 14 }}>

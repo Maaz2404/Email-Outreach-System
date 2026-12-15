@@ -1,20 +1,21 @@
 "use client";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, fmtRel, useData, usePending } from "@/components/api";
 import { Avatar } from "@/components/avatar";
 import { UsageLine } from "@/components/cards";
 import { Icon } from "@/components/icons";
+import { LinkInsertButton } from "@/components/LinkInsert";
 import { Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, Modal, MoreMenu, PageHeader, Skeleton, toast } from "@/components/ui";
 
 interface Mailbox {
   id: number; label: string; email: string; display_name: string; smtp_host: string; smtp_port: number; smtp_secure: number;
-  imap_host: string; imap_port: number; username: string; imap_username: string | null; has_imap_password: boolean; save_to_sent: number; status: string; last_error: string | null;
+  imap_host: string; imap_port: number; username: string; imap_username: string | null; has_imap_password: boolean; signature: string; save_to_sent: number; status: string; last_error: string | null;
   imap_last_poll: string | null; campaigns: { id: number; name: string }[];
   daily_limit: number; followup_share: number; hard_cap: number | null; sent_today: number; followups_sent_today: number; planned_today: number;
 }
 type Preset = { smtp_host: string; smtp_port: number; smtp_secure: number; imap_host: string; imap_port: number; save_to_sent: number };
 
-const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", separate_imap: false, imap_username: "", imap_password: "", has_imap_password: false, save_to_sent: 0, daily_limit: 30, followup_share: 15, hard_cap: null as number | null };
+const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", separate_imap: false, imap_username: "", imap_password: "", has_imap_password: false, signature: "", save_to_sent: 0, daily_limit: 30, followup_share: 15, hard_cap: null as number | null };
 type Form = typeof EMPTY & { id?: number };
 
 export default function MailboxesPage() {
@@ -117,6 +118,7 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
   const [preset, setPreset] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const sigRef = useRef<HTMLTextAreaElement>(null);
   const set = (p: Partial<Form>) => setF((x) => ({ ...x, ...p }));
   const editing = Boolean(f.id);
 
@@ -207,6 +209,16 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
             </Field>
           </div>
         )}
+
+        <h4 className="muted" style={{ fontSize: 11.5, textTransform: "uppercase", letterSpacing: "0.05em", margin: "8px 0 12px" }}>Signature (optional)</h4>
+        <div className="field">
+          <div className="row between" style={{ marginBottom: 4 }}>
+            <label htmlFor="mb-sig" style={{ margin: 0 }}>Appended automatically at send time</label>
+            <LinkInsertButton textareaRef={sigRef} value={f.signature} onChange={(signature) => set({ signature })} />
+          </div>
+          <textarea ref={sigRef} id="mb-sig" value={f.signature} onChange={(e) => set({ signature: e.target.value })} style={{ minHeight: 74 }} placeholder={"e.g.\nMaaz Ahmad\nFounder, [Synconnekt](https://synconnekt.com)"} />
+          <div className="hint">Supports embedded links like [Website](https://...). Leave blank for no signature.</div>
+        </div>
 
         <h4 className="muted" style={{ fontSize: 11.5, textTransform: "uppercase", letterSpacing: "0.05em", margin: "8px 0 12px" }}>Sending limits</h4>
         <div className="grid3">

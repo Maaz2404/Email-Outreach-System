@@ -9,6 +9,8 @@ const DEFAULTS = {
   followup_window_end: "22:00",
   /** Pakistan date of the last automatic daily Follow-up preparation. */
   followup_last_prepare: "",
+  /** JSON array of reusable link snippets: [{ label, url }] */
+  saved_links: "[]",
 } as const;
 
 export type SettingKey = keyof typeof DEFAULTS;
@@ -44,4 +46,33 @@ export function updateFollowupSettings(patch: Partial<FollowupSettings>): void {
   setSetting("followup_prompt", next.prompt.trim());
   setSetting("followup_window_start", next.windowStart.trim());
   setSetting("followup_window_end", next.windowEnd.trim());
+}
+
+export interface SavedLink {
+  label: string;
+  url: string;
+}
+
+export function savedLinks(): SavedLink[] {
+  try {
+    const raw = JSON.parse(getSetting("saved_links") || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((x): x is SavedLink => typeof x?.label === "string" && typeof x?.url === "string" && Boolean(x.label.trim() && x.url.trim()));
+  } catch {
+    return [];
+  }
+}
+
+export function setSavedLinks(links: SavedLink[]): SavedLink[] {
+  const clean: SavedLink[] = [];
+  for (const l of links) {
+    const label = (l.label ?? "").trim();
+    const url = (l.url ?? "").trim();
+    if (!label && !url) continue;
+    if (!label) throw new Error("Each saved link needs a label");
+    if (!/^https?:\/\/\S+$/i.test(url)) throw new Error(`Invalid URL for "${label}" (must start with http:// or https://)`);
+    clean.push({ label, url });
+  }
+  setSetting("saved_links", JSON.stringify(clean));
+  return clean;
 }

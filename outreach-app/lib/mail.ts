@@ -41,26 +41,73 @@ function imap(mb: MailboxRow): ImapFlow {
   });
 }
 
+import type { MailAttachment } from "./attachments.ts";
+
 export interface OutgoingMessage {
   to: string;
   subject: string;
   text: string;
   inReplyTo?: string | null;
   references?: string[];
+  attachments?: MailAttachment[];
+  signature?: string;
+}
+
+const MD_LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/**
+ * Append optional mailbox signature and render Markdown links `[label](https://...)`.
+ * Pure plain-text emails stay 100% plain text (no HTML part). Only when at least one embedded
+ * link is present do we produce a minimal multipart HTML alternative (no CSS bloat, no tracking).
+ */
+export function renderEmailContent(body: string, signature?: string): { text: string; html?: string } {
+  const sig = (signature ?? "").trim();
+  const combined = sig ? `${body.replace(/\s+$/, "")}\n\n${sig}` : body;
+  MD_LINK_RE.lastIndex = 0;
+  if (!MD_LINK_RE.test(combined)) {
+    return { text: combined };
+  }
+  const text = combined.replace(MD_LINK_RE, "$1 ($2)");
+  const paragraphs = combined
+    .replace(/\r\n/g, "\n")
+    .split(/\n{2,}/)
+    .map((para) => {
+      const parts: string[] = [];
+      let last = 0;
+      MD_LINK_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = MD_LINK_RE.exec(para)) !== null) {
+        if (m.index > last) parts.push(escapeHtml(para.slice(last, m.index)).replace(/\n/g, "<br>"));
+        parts.push(`<a href="${escapeHtml(m[2])}">${escapeHtml(m[1])}</a>`);
+        last = m.index + m[0].length;
+      }
+      if (last < para.length) parts.push(escapeHtml(para.slice(last)).replace(/\n/g, "<br>"));
+      return `<p style="margin:0 0 12px 0">${parts.join("")}</p>`;
+    })
+    .join("");
+  const html = `<!doctype html><html><body>${paragraphs}</body></html>`;
+  return { text, html };
 }
 
 /** Build the raw RFC 5322 message so we control (and keep) its Message-ID. */
 export async function buildRaw(mb: MailboxRow, m: OutgoingMessage): Promise<{ raw: Buffer; messageId: string }> {
   const messageId = `<${randomUUID()}@${emailDomain(mb.email) || "localhost"}>`;
   const builder = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: "windows" });
+  const { text, html } = renderEmailContent(m.text, m.signature !== undefined ? m.signature : mb.signature);
   const info = await builder.sendMail({
     from: { name: mb.display_name, address: mb.email },
     to: m.to,
     subject: m.subject,
-    text: m.text,
+    text,
+    html,
     messageId,
     inReplyTo: m.inReplyTo ?? undefined,
     references: m.references?.length ? m.references : undefined,
+    attachments: m.attachments?.length ? m.attachments : undefined,
   });
   return { raw: info.message as Buffer, messageId };
 }

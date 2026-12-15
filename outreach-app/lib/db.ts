@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   password_enc TEXT NOT NULL,
   imap_username TEXT,
   imap_password_enc TEXT,
+  signature TEXT NOT NULL DEFAULT '',
   save_to_sent INTEGER NOT NULL DEFAULT 0,
   daily_limit INTEGER NOT NULL DEFAULT 30,    -- Daily limit (GLOSSARY.md)
   followup_share INTEGER NOT NULL DEFAULT 15, -- Follow-up share of the Daily limit
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
   subject_guide TEXT NOT NULL DEFAULT '',     -- 4-step subject line (guidance or exact)
   example_subject TEXT NOT NULL DEFAULT '',   -- subject of the Example email
   model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
+  ab_enabled INTEGER NOT NULL DEFAULT 0,      -- 1 = A/B test enabled (50/50 split)
+  variant_b TEXT,                             -- JSON DraftingBrief for Variant B
   status TEXT NOT NULL DEFAULT 'setup',       -- setup | running | paused | archived
   period_start TEXT, period_end TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -51,6 +54,8 @@ CREATE TABLE IF NOT EXISTS emails (
   parent_email_id INTEGER REFERENCES emails(id),
   lead_tab TEXT NOT NULL, lead_key TEXT NOT NULL, lead_row INTEGER,
   lead_org TEXT NOT NULL DEFAULT '', lead_name TEXT NOT NULL DEFAULT '',
+  lead_location TEXT NOT NULL DEFAULT '',
+  variant TEXT NOT NULL DEFAULT 'A',          -- A | B
   to_addr TEXT NOT NULL,
   subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'draft',       -- draft | confirmed | scheduled | sending | sent | failed | bounced | cancelled
@@ -105,6 +110,21 @@ CREATE TABLE IF NOT EXISTS sheet_writes (
   last_error TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS attachments (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  storage_path TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS campaign_attachments (
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  attachment_id INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+  include_in_followups INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (campaign_id, attachment_id)
+);
 `;
 
 const g = globalThis as unknown as { __outreachDb?: DatabaseSync };
@@ -133,10 +153,15 @@ function migrate(d: DatabaseSync): void {
   add("mailboxes", "hard_cap", "INTEGER"); // NULL = no cap: the Daily limit only warns
   add("mailboxes", "imap_username", "TEXT");
   add("mailboxes", "imap_password_enc", "TEXT");
+  add("mailboxes", "signature", "TEXT NOT NULL DEFAULT ''");
   add("emails", "prepared", "INTEGER NOT NULL DEFAULT 0");
   add("emails", "deferrals", "INTEGER NOT NULL DEFAULT 0");
+  add("emails", "lead_location", "TEXT NOT NULL DEFAULT ''");
+  add("emails", "variant", "TEXT NOT NULL DEFAULT 'A'");
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "ab_enabled", "INTEGER NOT NULL DEFAULT 0");
+  add("campaigns", "variant_b", "TEXT");
   add("campaign_mailboxes", "weight", "INTEGER NOT NULL DEFAULT 1");
   // ADR 0003: per-Campaign follow-up settings were replaced by the Follow-up module.
   for (const col of ["followup_brief", "followup_wait_days", "followup_max", "auto_followups"])
@@ -179,6 +204,7 @@ export interface MailboxRow {
   smtp_host: string; smtp_port: number; smtp_secure: number;
   imap_host: string; imap_port: number; username: string; password_enc: string;
   imap_username: string | null; imap_password_enc: string | null;
+  signature: string;
   save_to_sent: number; daily_limit: number; followup_share: number; hard_cap: number | null; status: string; last_error: string | null;
   imap_uidvalidity: string | null; imap_last_uid: number | null; imap_last_poll: string | null;
   created_at: string;
@@ -188,13 +214,14 @@ export interface CampaignRow {
   personalisation: string; who_am_i: string; offer: string; cta: string;
   example_email: string; model_emails: string;
   subject_guide: string; example_subject: string;
+  ab_enabled: number; variant_b: string | null;
   status: "setup" | "running" | "paused" | "archived";
   period_start: string | null; period_end: string | null; created_at: string;
 }
 export interface EmailRow {
   id: number; campaign_id: number; mailbox_id: number | null; kind: "first" | "followup";
   parent_email_id: number | null; lead_tab: string; lead_key: string; lead_row: number | null;
-  lead_org: string; lead_name: string; to_addr: string; subject: string; body: string;
+  lead_org: string; lead_name: string; lead_location: string; variant: "A" | "B"; to_addr: string; subject: string; body: string;
   status: string; scheduled_at: string | null; sent_at: string | null; message_id: string | null;
   attempts: number; last_error: string | null; prepared: number; deferrals: number; created_at: string;
 }
@@ -203,6 +230,11 @@ export interface ReplyRow {
   lead_row: number | null; lead_org: string | null; kind: "reply" | "bounce" | "flagged";
   from_addr: string; subject: string; body_text: string; message_id: string; received_at: string;
   category: string | null; category_source: string | null; reviewed: number; created_at: string;
+}
+
+export interface AttachmentRow {
+  id: number; name: string; filename: string; mime_type: string;
+  size_bytes: number; storage_path: string; created_at: string;
 }
 
 /** Statuses that mean "this Lead is already in a Campaign". */

@@ -6,22 +6,35 @@ import { api, fmtDate, fmtDay, fmtTime, parseDate, plural, toLocalInput, useData
 import { Avatar } from "@/components/avatar";
 import { UsageLine, type MailboxUsage } from "@/components/cards";
 import { Icon } from "@/components/icons";
+import { LinkInsertButton } from "@/components/LinkInsert";
+import { FALLBACK_TIMEZONES, fmtLocalTime } from "@/lib/timezone";
 import {
   Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, Modal, MoreMenu, PageHeader, promptDialog,
-  Skeleton, SkeletonCards, Spinner, Stat, Tabs, toast,
+  Segmented, Skeleton, SkeletonCards, Spinner, Stat, Tabs, toast,
 } from "@/components/ui";
 
-interface Campaign {
-  id: number; name: string; method: "four_step" | "example"; personalisation: string; who_am_i: string; offer: string; cta: string;
-  example_email: string; subject_guide: string; example_subject: string; model_emails: string[]; status: string; period_start: string | null; period_end: string | null;
+interface BriefFields {
+  method: "four_step" | "example"; personalisation: string; who_am_i: string; offer: string; cta: string;
+  example_email: string; subject_guide: string; example_subject: string; model_emails: string[];
+}
+interface Campaign extends BriefFields {
+  id: number; name: string; ab_enabled: boolean; variant_b: BriefFields; status: string; period_start: string | null; period_end: string | null;
 }
 interface Email {
-  id: number; kind: "first" | "followup"; parent_email_id: number | null; lead_org: string; lead_name: string; to_addr: string;
+  id: number; kind: "first" | "followup"; parent_email_id: number | null; lead_org: string; lead_name: string; lead_location?: string;
+  variant: "A" | "B"; resolved_tz?: string | null; to_addr: string;
   subject: string; body: string; status: string; scheduled_at: string | null; sent_at: string | null; last_error: string | null;
   mailbox_id: number | null; mailbox_email: string | null; replied: number; attempts: number; deferrals: number;
 }
-interface Detail { campaign: Campaign; mailboxIds: number[]; mailboxWeights: Record<number, number>; emails: Email[] }
-interface Mailbox extends MailboxUsage { label: string; last_error: string | null; campaigns: { id: number; name: string }[] }
+interface Attachment {
+  id: number; name: string; filename: string; mime_type: string; size_bytes: number; include_in_followups?: number;
+}
+interface AbStat { label: string; sent: number; bounced: number; replied: number; positive: number }
+interface Detail {
+  campaign: Campaign; mailboxIds: number[]; mailboxWeights: Record<number, number>;
+  attachments: Attachment[]; abStats: AbStat[]; emails: Email[];
+}
+interface Mailbox extends MailboxUsage { label: string; signature?: string; last_error: string | null; campaigns: { id: number; name: string }[] }
 
 type View = "drafts" | "queue" | "sent" | "settings";
 /** Runs an action under a pending key, reloads, and reports failure as a toast. */
@@ -114,6 +127,30 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
         <Stat label="Replied" value={replied} tone={replied ? "good" : undefined} hint={firstsSent ? `${((replied / firstsSent) * 100).toFixed(1)}% reply rate` : "—"} />
       </div>
 
+      {data.abStats && data.abStats.length > 0 && (
+        <div className="card card-pad mb-3">
+          <div className="row between mb-2">
+            <h3 style={{ fontSize: 13 }}>A/B test performance</h3>
+            <span className="muted small-text">First emails · 50/50 split</span>
+          </div>
+          <div className="grid2">
+            {data.abStats.map((r) => {
+              const del = r.sent - r.bounced;
+              const rr = del ? `${((r.replied / del) * 100).toFixed(1)}%` : "–";
+              const pr = del ? `${((r.positive / del) * 100).toFixed(1)}%` : "–";
+              return (
+                <div key={r.label} className="row between" style={{ background: "var(--surface-2)", borderRadius: "var(--r-sm)", padding: "8px 12px" }}>
+                  <strong>{r.label}</strong>
+                  <span className="small-text text-2 num">
+                    {r.sent} sent · <strong>{r.replied}</strong> replied ({rr}) · <strong>{r.positive}</strong> interested ({pr})
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <Tabs value={view ?? "drafts"} onChange={setView} items={[
         { key: "drafts", label: "Drafts", count: drafts.length },
         { key: "queue", label: "Queue", count: queue.length },
@@ -121,16 +158,29 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
         { key: "settings", label: "Brief & mailboxes" },
       ]} />
 
-      {view === "drafts" && <DraftsView drafts={drafts} url={url} act={act} pend={pend} />}
-      {view === "queue" && <QueueView queue={queue} url={url} act={act} pend={pend} onScheduled={() => void reload()} />}
-      {view === "sent" && <SentList emails={sent} all={emails} act={act} pend={pend} />}
+      {view === "drafts" && (
+        <DraftsView
+          drafts={drafts}
+          abEnabled={c.ab_enabled}
+          attachments={data.attachments ?? []}
+          mailboxes={(mbData?.mailboxes ?? []).filter((m) => data.mailboxIds.includes(m.id))}
+          url={url}
+          act={act}
+          pend={pend}
+        />
+      )}
+      {view === "queue" && <QueueView queue={queue} abEnabled={c.ab_enabled} url={url} act={act} pend={pend} onScheduled={() => void reload()} />}
+      {view === "sent" && <SentList emails={sent} all={emails} abEnabled={c.ab_enabled} attachments={data.attachments ?? []} act={act} pend={pend} />}
       <div hidden={view !== "settings"}>
         <div className="grid2">
           <BriefEditor campaign={c} onSaved={(d) => setData(d)} />
-          <MailboxPicker campaignId={c.id} selected={data.mailboxIds} weights={data.mailboxWeights ?? {}} mailboxes={mbData?.mailboxes ?? null} disabled={c.status === "archived"} busy={pend.is("mailboxes")}
-            onChange={(ids, mailboxWeights, done) => act("mailboxes", async () => { setData(await api<Detail>(url, { method: "PATCH", body: { mailboxIds: ids, mailboxWeights } })); await reloadMb(); }, done)}
-            onReassign={(mid) => act(`reassign:${mid}`, () => api(`${url}/reassign`, { body: { mailboxId: mid } }), "Emails moved to the other mailboxes")}
-            reassigning={(mid) => pend.is(`reassign:${mid}`)} />
+          <div className="stack">
+            <MailboxPicker campaignId={c.id} selected={data.mailboxIds} weights={data.mailboxWeights ?? {}} mailboxes={mbData?.mailboxes ?? null} disabled={c.status === "archived"} busy={pend.is("mailboxes")}
+              onChange={(ids, mailboxWeights, done) => act("mailboxes", async () => { setData(await api<Detail>(url, { method: "PATCH", body: { mailboxIds: ids, mailboxWeights } })); await reloadMb(); }, done)}
+              onReassign={(mid) => act(`reassign:${mid}`, () => api(`${url}/reassign`, { body: { mailboxId: mid } }), "Emails moved to the other mailboxes")}
+              reassigning={(mid) => pend.is(`reassign:${mid}`)} />
+            <AttachmentsCard campaignId={c.id} attachments={data.attachments ?? []} disabled={c.status === "archived"} onChanged={() => void reload()} />
+          </div>
         </div>
       </div>
     </div>
@@ -142,12 +192,72 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
 type Pend = ReturnType<typeof usePending>;
 type Edit = { id: number; subject: string; body: string; baseSubject: string; baseBody: string };
 
-function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; act: Act; pend: Pend }) {
+function VariantPill({ v, show }: { v: "A" | "B"; show: boolean }) {
+  if (!show && v !== "B") return null;
+  return <span className={`pill ${v === "B" ? "accent" : "info"}`} style={{ fontSize: 11, padding: "1px 6px" }}>{v}</span>;
+}
+
+function lintDraft(subject: string, body: string): { words: number; warnings: string[] } {
+  const words = body.trim() ? body.trim().split(/\s+/).length : 0;
+  const combined = `${subject}\n${body}`;
+  const warnings: string[] = [];
+  if (/\{\{[^}]+\}\}/.test(combined)) warnings.push("Contains {{placeholder}}");
+  // Ignore valid markdown links [label](https://...) when checking for leftover [placeholder] brackets.
+  const withoutLinks = combined.replace(/\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/g, "");
+  if (/\[[^\]]{1,40}\]/.test(withoutLinks)) warnings.push("Contains [bracket] placeholder");
+  if (/\bnot found\b/i.test(combined)) warnings.push('Contains "Not found"');
+  if (words > 140) warnings.push(`Long (${words} words)`);
+  return { words, warnings };
+}
+
+function fmtSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const CONTEXT_FIELDS: [string, string][] = [
+  ["Personal hook / common ground", "Personal hook"],
+  ["Problems / signals", "Problems & signals"],
+  ["Personalisation notes", "Personalisation"],
+  ["Company info", "Company"],
+  ["Fit reason", "Why this fit"],
+  ["Location", "Location"],
+];
+
+function DraftsView({
+  drafts, abEnabled, attachments, mailboxes, url, act, pend,
+}: {
+  drafts: Email[]; abEnabled: boolean; attachments: Attachment[]; mailboxes: Mailbox[]; url: string; act: Act; pend: Pend;
+}) {
   const [sel, setSel] = useState<number | null>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
+  const [showCtx, setShowCtx] = useState(false);
+  const [ctxCache, setCtxCache] = useState<Record<number, Record<string, string> | null>>({});
+  const [ctxLoading, setCtxLoading] = useState(false);
+  const [regenOpen, setRegenOpen] = useState(false);
+  const [regenNote, setRegenNote] = useState("");
+  const [regenVariant, setRegenVariant] = useState<"A" | "B">("A");
   const cur = drafts.find((d) => d.id === sel) ?? drafts[0] ?? null;
   const dirty = !!edit && edit.id === cur?.id && (edit.subject !== edit.baseSubject || edit.body !== edit.baseBody);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    setRegenOpen(false);
+    setRegenNote("");
+    if (cur) setRegenVariant(cur.variant);
+  }, [cur?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!showCtx || !cur || cur.id in ctxCache) return;
+    let alive = true;
+    setCtxLoading(true);
+    api<{ fields: Record<string, string> | null }>(`/api/emails/${cur.id}/context`)
+      .then((r) => { if (alive) setCtxCache((c) => ({ ...c, [cur.id]: r.fields })); })
+      .catch(() => { if (alive) setCtxCache((c) => ({ ...c, [cur.id]: null })); })
+      .finally(() => { if (alive) setCtxLoading(false); });
+    return () => { alive = false; };
+  }, [showCtx, cur?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!cur) { setEdit(null); return; }
@@ -191,11 +301,37 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
     const next = nextAfter(cur.id);
     if (await act(`discard:${cur.id}`, () => api(`/api/emails/${cur.id}`, { method: "DELETE" }), "Draft discarded")) setSel(next);
   }
-  async function regenerate() {
+  async function runRegenerate(instruction?: string, variant?: "A" | "B") {
     if (!cur) return;
     if (dirty && !(await confirmDialog({ title: "Regenerate this draft?", body: "Your unsaved edits to this draft will be replaced by a new AI draft.", confirmLabel: "Regenerate" }))) return;
     setEdit(null);
-    await act(`regen:${cur.id}`, () => api(`/api/emails/${cur.id}/regenerate`, { body: {} }), "Regenerating…");
+    setRegenOpen(false);
+    setRegenNote("");
+    await act(`regen:${cur.id}`, () => api(`/api/emails/${cur.id}/regenerate`, { body: { instruction: instruction?.trim() || undefined, variant } }), "Regenerating…");
+  }
+  async function sendTest() {
+    if (!cur || !edit) return;
+    let last = "";
+    try { last = localStorage.getItem("testEmailTo") ?? ""; } catch {}
+    const to = await promptDialog({
+      title: "Send test email",
+      label: "Recipient email",
+      initial: last,
+      hint: "Sends this draft (including embedded links, signature, and campaign attachments) with [TEST] in the subject.",
+      confirmLabel: "Send test",
+    });
+    if (!to) return;
+    try { localStorage.setItem("testEmailTo", to.trim()); } catch {}
+    await pend.run(`test:${cur.id}`, async () => {
+      try {
+        const r = await api<{ from: string; to: string; attachments: number }>(`/api/emails/${cur.id}/test`, {
+          body: { to: to.trim(), subject: edit.subject, body: edit.body },
+        });
+        toast.success(`Test sent from ${r.from} to ${r.to}${r.attachments ? ` (${plural(r.attachments, "attachment")})` : ""}`);
+      } catch (e) {
+        toast.error((e as Error).message);
+      }
+    });
   }
   async function confirmAll() {
     if (!(await saveEdits())) return;
@@ -223,6 +359,8 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
       const inList = !!(e.target as HTMLElement).closest?.(".list");
       if (e.key === "j" || (inList && e.key === "ArrowDown")) { const n = drafts[i + 1]; if (n) { e.preventDefault(); void select(n.id); } }
       if (e.key === "k" || (inList && e.key === "ArrowUp")) { const n = drafts[i - 1]; if (n) { e.preventDefault(); void select(n.id); } }
+      if (e.key.toLowerCase() === "r" && cur?.kind === "first") { e.preventDefault(); setRegenOpen((o) => !o); }
+      if (e.key.toLowerCase() === "d" && cur) { e.preventDefault(); void discardCur(); }
     };
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
@@ -235,13 +373,17 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
   }
   const ready = drafts.filter((d) => d.status === "draft" && d.body).length;
   const busyCur = cur && (pend.is(`confirm:${cur.id}`) || pend.is(`discard:${cur.id}`) || pend.is(`regen:${cur.id}`));
+  const lint = edit ? lintDraft(edit.subject, edit.body) : null;
+  const ctxFields = cur ? ctxCache[cur.id] : undefined;
+  const sigPreview = mailboxes.find((m) => m.signature?.trim())?.signature?.trim() ?? "";
+  const activeAttachments = cur ? attachments.filter((a) => cur.kind === "first" || Boolean(a.include_in_followups)) : [];
 
   return (
     <>
       <div className="toolbar">
         <span className="text-2">{plural(drafts.length, "draft")} · {ready} ready</span>
         <span className="muted small-text">
-          <span className="kbd">J</span>/<span className="kbd">K</span> move · <span className="kbd">Ctrl</span>+<span className="kbd">Enter</span> confirm
+          <span className="kbd">J</span>/<span className="kbd">K</span> move · <span className="kbd">R</span> regen · <span className="kbd">D</span> discard · <span className="kbd">Ctrl</span>+<span className="kbd">Enter</span> confirm
         </span>
         <span className="grow" />
         <Button variant="danger" icon="trash" pending={pend.is("discardAll")} onClick={discardAll}>Discard all</Button>
@@ -255,7 +397,10 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
               <span className="grow" style={{ minWidth: 0 }}>
                 <span className="row between" style={{ flexWrap: "nowrap" }}>
                   <span className="li-title truncate">{d.lead_org || d.to_addr}</span>
-                  {d.status === "generating" ? <Spinner size={12} /> : d.last_error ? <Icon name="alert" size={14} style={{ color: "var(--bad)" }} /> : null}
+                  <span className="row tight" style={{ flexWrap: "nowrap" }}>
+                    <VariantPill v={d.variant} show={abEnabled} />
+                    {d.status === "generating" ? <Spinner size={12} /> : d.last_error ? <Icon name="alert" size={14} style={{ color: "var(--bad)" }} /> : null}
+                  </span>
                 </span>
                 <span className="li-sub truncate" style={{ display: "block" }}>{d.status === "generating" ? "Writing…" : d.subject || "(no subject)"}</span>
               </span>
@@ -268,12 +413,43 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
               <div className="row tight" style={{ minWidth: 0 }}>
                 <Avatar name={cur.lead_org || cur.to_addr} size={32} />
                 <div style={{ minWidth: 0 }}>
-                  <div className="cell-strong truncate">{cur.lead_org}{cur.kind === "followup" && <> <Badge value="followup" /></>}</div>
+                  <div className="row tight">
+                    <span className="cell-strong truncate">{cur.lead_org}</span>
+                    <VariantPill v={cur.variant} show={abEnabled} />
+                    {cur.kind === "followup" && <Badge value="followup" />}
+                  </div>
                   <div className="editor-meta"><span>{cur.lead_name}</span><span className="mono">{cur.to_addr}</span></div>
                 </div>
               </div>
-              {dirty && <span className="pill warn"><span className="dot" />Unsaved</span>}
+              <div className="row tight">
+                <Button size="sm" variant={showCtx ? "secondary" : "ghost"} icon="info" onClick={() => setShowCtx((v) => !v)}>
+                  Lead context
+                </Button>
+                {dirty && <span className="pill warn"><span className="dot" />Unsaved</span>}
+              </div>
             </div>
+            {showCtx && (
+              <div style={{ background: "var(--surface-2)", borderBottom: "1px solid var(--border)", padding: "10px 16px" }}>
+                {ctxLoading ? (
+                  <div className="row muted small-text"><Spinner size={12} />Loading lead research from sheet…</div>
+                ) : !ctxFields ? (
+                  <div className="muted small-text">Lead research not available from the sheet.</div>
+                ) : (
+                  <div className="stack" style={{ gap: 6 }}>
+                    <div className="row tight">
+                      {ctxFields.Website && <a className="btn sm" href={/^https?:/.test(ctxFields.Website) ? ctxFields.Website : `https://${ctxFields.Website}`} target="_blank" rel="noreferrer"><Icon name="external" size={12} />Website</a>}
+                      {/linkedin\.com\/in\//i.test(ctxFields["LinkedIn (person)"] ?? "") && <a className="btn sm" href={ctxFields["LinkedIn (person)"]} target="_blank" rel="noreferrer"><Icon name="linkedin" size={12} />LinkedIn</a>}
+                      {ctxFields["Job title"] && <span className="muted small-text">{ctxFields["Job title"]}</span>}
+                    </div>
+                    {CONTEXT_FIELDS.filter(([k]) => ctxFields[k] && !/^(not found|not checked)$/i.test(ctxFields[k])).map(([k, title]) => (
+                      <div key={k} className="small-text">
+                        <strong className="text-2">{title}:</strong> <span>{ctxFields[k]}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {cur.status === "generating" || !edit || edit.id !== cur.id ? (
               <div className="card-body stack">
                 <div className="row muted"><Spinner />The AI is writing this draft…</div>
@@ -285,12 +461,56 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
                   {cur.last_error && <ErrorBar error={cur.last_error} />}
                   <input className="subject w-full" value={edit.subject} placeholder="Subject" aria-label="Subject"
                     onChange={(e) => setEdit({ ...edit, subject: e.target.value })} />
-                  <div style={{ height: 1, background: "var(--border)", margin: "4px 0 12px" }} />
+                  <div style={{ height: 1, background: "var(--border)", margin: "4px 0 8px" }} />
+                  <div className="row between" style={{ marginBottom: 6 }}>
+                    <div className="row tight">
+                      <LinkInsertButton textareaRef={bodyRef} value={edit.body} onChange={(body) => setEdit({ ...edit, body })} />
+                    </div>
+                    <div className="row tight small-text">
+                      {lint && lint.warnings.map((w) => <span key={w} className="pill warn"><span className="dot" />{w}</span>)}
+                      {lint && <span className="muted num">{plural(lint.words, "word")}</span>}
+                    </div>
+                  </div>
                   <textarea ref={bodyRef} className="body" value={edit.body} aria-label="Email body" onChange={(e) => setEdit({ ...edit, body: e.target.value })} />
+                  {sigPreview && (
+                    <div className="mt-2 small-text muted" style={{ borderTop: "1px dashed var(--border)", paddingTop: 8, whiteSpace: "pre-wrap" }}>
+                      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 2 }}>Mailbox signature preview</div>
+                      {sigPreview}
+                    </div>
+                  )}
+                  {activeAttachments.length > 0 && (
+                    <div className="row tight mt-2">
+                      <span className="muted small-text">Attachments:</span>
+                      {activeAttachments.map((a) => (
+                        <span key={a.id} className="chip plain" title={a.filename}>{a.name} ({fmtSize(a.size_bytes)})</span>
+                      ))}
+                    </div>
+                  )}
+                  {regenOpen && cur.kind === "first" && (
+                    <div className="mt-3" style={{ background: "var(--surface-2)", borderRadius: "var(--r-sm)", padding: 10 }}>
+                      <div className="row tight" style={{ flexWrap: "wrap" }}>
+                        <input autoFocus className="grow" value={regenNote} onChange={(e) => setRegenNote(e.target.value)}
+                          placeholder="Optional instruction (e.g. shorter, mention their app, more casual)…"
+                          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runRegenerate(regenNote, regenVariant); } if (e.key === "Escape") setRegenOpen(false); }} />
+                        {abEnabled && (
+                          <Segmented label="Variant" value={regenVariant} onChange={setRegenVariant} items={[{ key: "A", label: "Variant A" }, { key: "B", label: "Variant B" }]} />
+                        )}
+                        <Button size="sm" variant="primary" icon="refresh" onClick={() => void runRegenerate(regenNote, regenVariant)}>Regenerate</Button>
+                        <Button size="sm" variant="ghost" onClick={() => setRegenOpen(false)}>Cancel</Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="modal-foot" style={{ justifyContent: "space-between" }}>
                   <div className="row">
-                    {cur.kind === "first" && <Button size="sm" icon="refresh" pending={pend.is(`regen:${cur.id}`)} disabled={!!busyCur} onClick={regenerate}>Regenerate</Button>}
+                    {cur.kind === "first" && (
+                      <Button size="sm" icon="refresh" pending={pend.is(`regen:${cur.id}`)} disabled={!!busyCur} onClick={() => setRegenOpen((o) => !o)}>
+                        Regenerate
+                      </Button>
+                    )}
+                    <Button size="sm" icon="send" pending={pend.is(`test:${cur.id}`)} disabled={!!busyCur || !edit.body.trim()} onClick={sendTest}>
+                      Send test
+                    </Button>
                     <Button size="sm" variant="danger" icon="trash" pending={pend.is(`discard:${cur.id}`)} disabled={!!busyCur} onClick={discardCur}>Discard</Button>
                   </div>
                   <div className="row">
@@ -309,7 +529,7 @@ function DraftsView({ drafts, url, act, pend }: { drafts: Email[]; url: string; 
 
 // ---------- queue ----------
 
-function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url: string; act: Act; pend: Pend; onScheduled: () => void }) {
+function QueueView({ queue, abEnabled, url, act, pend, onScheduled }: { queue: Email[]; abEnabled: boolean; url: string; act: Act; pend: Pend; onScheduled: () => void }) {
   // Schedule sending only times first emails; a Follow-up already got its time from the Follow-up module.
   const waiting = queue.filter((e) => e.kind === "first" && e.status === "confirmed").length;
   const scheduled = queue.filter((e) => e.kind === "first" && e.status !== "confirmed").length;
@@ -335,11 +555,19 @@ function QueueView({ queue, url, act, pend, onScheduled }: { queue: Email[]; url
           <div className="card">
             {g.items.map((e) => (
               <div key={e.id} className="timeline-row">
-                <span className="t">{e.scheduled_at ? fmtTime(e.scheduled_at) : "—"}</span>
+                <span className="t">
+                  {e.scheduled_at ? fmtTime(e.scheduled_at) : "—"}
+                  {e.scheduled_at && e.resolved_tz && (
+                    <span className="muted" style={{ display: "block", fontSize: 10.5 }} title={`${e.lead_location || ""} (${e.resolved_tz})`}>
+                      {fmtLocalTime(e.scheduled_at, e.resolved_tz)}
+                    </span>
+                  )}
+                </span>
                 <div style={{ minWidth: 0 }}>
                   <div className="row tight" style={{ flexWrap: "nowrap" }}>
                     <strong className="truncate">{e.lead_org}</strong>
                     <span className="muted small-text truncate">· {e.lead_name}</span>
+                    <VariantPill v={e.variant} show={abEnabled} />
                     {e.kind === "followup" && <Badge value="followup" />}
                   </div>
                   <div className="cell-sub truncate">{e.subject}</div>
@@ -375,8 +603,10 @@ type Warning = { email: string; perDay: number; limit: number; others: number; h
 function Scheduler({ campaignUrl, waiting, scheduled, onScheduled }: { campaignUrl: string; waiting: number; scheduled: number; onScheduled: () => void }) {
   const now = useMemo(() => new Date(), []);
   const [start, setStart] = useState(toLocalInput(new Date(now.getTime() + 5 * 60_000)));
-  const [end, setEnd] = useState(toLocalInput(new Date(now.getTime() + 4 * 3600_000)));
+  const [end, setEnd] = useState(toLocalInput(new Date(now.getTime() + 24 * 3600_000)));
   const [also, setAlso] = useState(false);
+  const [businessHours, setBusinessHours] = useState(true);
+  const [fallbackTz, setFallbackTz] = useState("Asia/Karachi");
   const [warnings, setWarnings] = useState<Warning[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [modalErr, setModalErr] = useState<string | null>(null);
@@ -385,12 +615,29 @@ function Scheduler({ campaignUrl, waiting, scheduled, onScheduled }: { campaignU
   const count = waiting + (also ? scheduled : 0);
   const invalid = isNaN(s) || isNaN(e) ? "Pick both times." : e <= s ? "The end must be after the start." : e < Date.now() ? "The end is in the past." : null;
 
+  function applyPreset(days: number) {
+    const t = new Date();
+    const sDate = new Date(t.getTime() + 5 * 60_000);
+    const eDate = new Date(t.getTime() + days * 24 * 3600_000);
+    setStart(toLocalInput(sDate));
+    setEnd(toLocalInput(eDate));
+  }
+
   async function go(force: boolean) {
     if (invalid || busy || count === 0) return;
     setBusy(true);
     setModalErr(null);
     try {
-      const r = await api<{ applied: boolean; warnings: Warning[]; count: number; status?: string }>(`${campaignUrl}/schedule`, { body: { start: new Date(start).toISOString(), end: new Date(end).toISOString(), force, includeScheduled: also } });
+      const r = await api<{ applied: boolean; warnings: Warning[]; count: number; status?: string }>(`${campaignUrl}/schedule`, {
+        body: {
+          start: new Date(start).toISOString(),
+          end: new Date(end).toISOString(),
+          force,
+          includeScheduled: also,
+          businessHours,
+          fallbackTz,
+        },
+      });
       if (!r.applied) { setWarnings(r.warnings); return; }
       setWarnings(null);
       toast.success(`${plural(r.count, "email")} scheduled · ${r.status === "paused" ? "campaign is still paused" : "campaign is live"}`);
@@ -405,7 +652,19 @@ function Scheduler({ campaignUrl, waiting, scheduled, onScheduled }: { campaignU
   return (
     <div className="card card-pad mb-3">
       <div className="row between mb-3">
-        <div><h3>Schedule sending</h3><div className="card-sub">Emails go out at random times between these two moments. Only emails still waiting for a time are moved; ones already scheduled keep theirs.</div></div>
+        <div>
+          <h3>Schedule sending</h3>
+          <div className="card-sub">
+            {businessHours
+              ? "Each lead is scheduled at a random time between 9:00 AM and 5:00 PM in their own state/country time zone (US, AU, Gulf, UK, PK, etc.)."
+              : "Emails go out at random times between these two moments. Only emails still waiting for a time are moved; ones already scheduled keep theirs."}
+          </div>
+        </div>
+        <div className="row tight">
+          <Button size="sm" variant="ghost" onClick={() => applyPreset(1)}>Next 24h</Button>
+          <Button size="sm" variant="ghost" onClick={() => applyPreset(3)}>Next 3 days</Button>
+          <Button size="sm" variant="ghost" onClick={() => applyPreset(5)}>Next 5 days</Button>
+        </div>
       </div>
       <div className="scheduler">
         <Field label="From" htmlFor="sch-s"><input id="sch-s" type="datetime-local" value={start} onChange={(ev) => setStart(ev.target.value)} /></Field>
@@ -413,8 +672,22 @@ function Scheduler({ campaignUrl, waiting, scheduled, onScheduled }: { campaignU
         <Button variant="primary" icon="send" pending={busy && !warnings} disabled={count === 0 || !!invalid} onClick={() => go(false)}>Schedule {count ? plural(count, "email") : ""}</Button>
         <span className="muted small-text" style={{ paddingBottom: 8 }}>Times in {tz}</span>
       </div>
+      <div className="row mt-3" style={{ gap: 16 }}>
+        <label className="check-label">
+          <input type="checkbox" checked={businessHours} onChange={(ev) => setBusinessHours(ev.target.checked)} />
+          Auto business hours (9:00–17:00 in each lead’s time zone)
+        </label>
+        {businessHours && (
+          <label className="row tight small-text muted">
+            <span>Fallback TZ:</span>
+            <select value={fallbackTz} onChange={(ev) => setFallbackTz(ev.target.value)} style={{ padding: "3px 8px", fontSize: 12.5 }}>
+              {FALLBACK_TIMEZONES.map((z) => <option key={z.value} value={z.value}>{z.label}</option>)}
+            </select>
+          </label>
+        )}
+      </div>
       {scheduled > 0 && (
-        <label className="check-label mt-3">
+        <label className="check-label mt-2">
           <input type="checkbox" checked={also} onChange={(ev) => setAlso(ev.target.checked)} />
           Also give new times to the {plural(scheduled, "email")} that {scheduled === 1 ? "is" : "are"} already scheduled
         </label>
@@ -439,8 +712,9 @@ function Scheduler({ campaignUrl, waiting, scheduled, onScheduled }: { campaignU
 
 // ---------- sent ----------
 
-function Thread({ e, depth, all, onFollowup, act, pend }: { e: Email; depth: number; all: Email[]; onFollowup: (e: Email) => void; act: Act; pend: Pend }) {
+function Thread({ e, depth, all, abEnabled, attachments, onFollowup, act, pend }: { e: Email; depth: number; all: Email[]; abEnabled: boolean; attachments: Attachment[]; onFollowup: (e: Email) => void; act: Act; pend: Pend }) {
   const kids = all.filter((c) => c.parent_email_id === e.id && c.status !== "cancelled");
+  const atts = attachments.filter((a) => e.kind === "first" || Boolean(a.include_in_followups));
   return (
     <div className="thread">
       <div className="email-card">
@@ -451,6 +725,7 @@ function Thread({ e, depth, all, onFollowup, act, pend }: { e: Email; depth: num
               <div className="row tight">
                 <strong className="truncate">{depth === 0 ? e.lead_org : "Follow-up"}</strong>
                 {depth === 0 && <span className="muted small-text truncate">· {e.lead_name}</span>}
+                {depth === 0 && <VariantPill v={e.variant} show={abEnabled} />}
                 <Badge value={e.status} />
                 {e.replied && depth === 0 ? <Badge value="replied" /> : null}
               </div>
@@ -463,16 +738,20 @@ function Thread({ e, depth, all, onFollowup, act, pend }: { e: Email; depth: num
           </div>
         </div>
         {e.last_error && e.status !== "sent" && <div className="small-text mt-2" style={{ color: "var(--bad)" }}>{e.last_error}</div>}
-        <details className="mt-2"><summary>{e.subject}</summary><div className="email-body">{e.body}</div></details>
+        <details className="mt-2">
+          <summary>{e.subject}</summary>
+          <div className="email-body">{e.body}</div>
+          {atts.length > 0 && <div className="row tight mt-2">{atts.map((a) => <span key={a.id} className="chip plain">{a.name}</span>)}</div>}
+        </details>
       </div>
       {kids.length > 0 && (
-        <div className="thread-children">{kids.map((c) => <Thread key={c.id} e={c} depth={depth + 1} all={all} onFollowup={onFollowup} act={act} pend={pend} />)}</div>
+        <div className="thread-children">{kids.map((c) => <Thread key={c.id} e={c} depth={depth + 1} all={all} abEnabled={abEnabled} attachments={attachments} onFollowup={onFollowup} act={act} pend={pend} />)}</div>
       )}
     </div>
   );
 }
 
-function SentList({ emails, all, act, pend }: { emails: Email[]; all: Email[]; act: Act; pend: Pend }) {
+function SentList({ emails, all, abEnabled, attachments, act, pend }: { emails: Email[]; all: Email[]; abEnabled: boolean; attachments: Attachment[]; act: Act; pend: Pend }) {
   const [fu, setFu] = useState<Email | null>(null);
   const [text, setText] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -498,7 +777,7 @@ function SentList({ emails, all, act, pend }: { emails: Email[]; all: Email[]; a
   if (emails.length === 0) return <div className="card"><EmptyState icon="send" title="Nothing sent yet">Sent emails and their follow-ups show up here as threads.</EmptyState></div>;
   return (
     <>
-      {firsts.map((e) => <Thread key={e.id} e={e} depth={0} all={all} act={act} pend={pend} onFollowup={(x) => { setFu(x); setText(""); setErr(null); }} />)}
+      {firsts.map((e) => <Thread key={e.id} e={e} depth={0} all={all} abEnabled={abEnabled} attachments={attachments} act={act} pend={pend} onFollowup={(x) => { setFu(x); setText(""); setErr(null); }} />)}
       {fu && (
         <Modal title={`Follow up with ${fu.lead_name || fu.to_addr}`} onClose={() => setFu(null)} wide busy={sending}
           footer={<><Button onClick={() => setFu(null)} disabled={sending}>Cancel</Button><Button variant="primary" icon="send" pending={sending} disabled={!text.trim()} onClick={send}>Send follow-up</Button></>}>
@@ -516,19 +795,45 @@ function SentList({ emails, all, act, pend }: { emails: Email[]; all: Email[]; a
 
 function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: Detail) => void }) {
   const [b, setB] = useState(campaign);
+  const [tab, setTab] = useState<"A" | "B">("A");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  useEffect(() => { setB(campaign); setDirty(false); }, [campaign.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setB(campaign); setDirty(false); setTab("A"); }, [campaign.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = (patch: Partial<Campaign>) => { setB((x) => ({ ...x, ...patch })); setDirty(true); };
+
+  const active: BriefFields = tab === "B" && b.ab_enabled ? b.variant_b : b;
+  const setActive = (patch: Partial<BriefFields>) => {
+    if (tab === "B" && b.ab_enabled) {
+      setB((x) => ({ ...x, variant_b: { ...x.variant_b, ...patch } }));
+    } else {
+      setB((x) => ({ ...x, ...patch }));
+    }
+    setDirty(true);
+  };
+
+  const copyAToB = () => {
+    setB((x) => ({
+      ...x,
+      variant_b: {
+        method: x.method, personalisation: x.personalisation, who_am_i: x.who_am_i, offer: x.offer, cta: x.cta,
+        example_email: x.example_email, subject_guide: x.subject_guide, example_subject: x.example_subject, model_emails: [...x.model_emails],
+      },
+    }));
+    setDirty(true);
+    toast.success("Copied Variant A into Variant B");
+  };
 
   const save = useCallback(async () => {
     if (saving) return;
     setSaving(true);
     setErr(null);
     try {
-      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails } = b;
-      onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, { method: "PATCH", body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails } }));
+      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, ab_enabled, variant_b } = b;
+      onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, {
+        method: "PATCH",
+        body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, ab_enabled, variant_b },
+      }));
       setDirty(false);
       toast.success("Brief saved");
     } catch (e) {
@@ -553,43 +858,64 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
       <div className="card-body">
         <ErrorBar error={err} onClose={() => setErr(null)} />
         <Field label="Campaign name" htmlFor="b-name"><input id="b-name" value={b.name} onChange={(e) => set({ name: e.target.value })} /></Field>
+
+        <div className="field">
+          <div className="row between">
+            <label className="check-label">
+              <input type="checkbox" checked={b.ab_enabled} onChange={(e) => {
+                const on = e.target.checked;
+                set({ ab_enabled: on });
+                if (!on) setTab("A");
+              }} />
+              Enable A/B testing (50/50 split)
+            </label>
+            {b.ab_enabled && (
+              <div className="row tight">
+                <Segmented label="Variant" value={tab} onChange={setTab} items={[{ key: "A", label: "Variant A" }, { key: "B", label: "Variant B" }]} />
+                {tab === "B" && <Button size="sm" variant="ghost" icon="copy" onClick={copyAToB}>Copy A → B</Button>}
+              </div>
+            )}
+          </div>
+          {b.ab_enabled && <div className="hint">Half of newly drafted leads use Variant A and half use Variant B. Compare reply rates in Stats.</div>}
+        </div>
+
         <Field label="Method">
           <div role="radiogroup" className="row" style={{ gap: 16 }}>
-            <label className="check-label"><input type="radio" name="method" checked={b.method === "four_step"} onChange={() => set({ method: "four_step" })} /> 4-step framework</label>
-            <label className="check-label"><input type="radio" name="method" checked={b.method === "example"} onChange={() => set({ method: "example" })} /> Imitate an example email</label>
+            <label className="check-label"><input type="radio" name={`method-${tab}`} checked={active.method === "four_step"} onChange={() => setActive({ method: "four_step" })} /> 4-step framework</label>
+            <label className="check-label"><input type="radio" name={`method-${tab}`} checked={active.method === "example"} onChange={() => setActive({ method: "example" })} /> Imitate an example email</label>
           </div>
         </Field>
-        {b.method === "four_step" ? (
+        {active.method === "four_step" ? (
           <>
             <Field label="Subject" htmlFor="b-subj" hint="An exact subject, or guidance for one. Blank lets the AI pick a short personal subject.">
-              <input id="b-subj" value={b.subject_guide} onChange={(e) => set({ subject_guide: e.target.value })} placeholder='e.g. "quick one {first name}"' />
+              <input id="b-subj" value={active.subject_guide} onChange={(e) => setActive({ subject_guide: e.target.value })} placeholder='e.g. "quick one {first name}"' />
             </Field>
             <Field label="1 · Personalisation" htmlFor="b-p" hint="The AI gets the most freedom here and uses the lead’s research from the sheet.">
-              <textarea id="b-p" value={b.personalisation} onChange={(e) => set({ personalisation: e.target.value })} placeholder="e.g. open with their latest launch or post; Salam for Gulf leads" />
+              <textarea id="b-p" value={active.personalisation} onChange={(e) => setActive({ personalisation: e.target.value })} placeholder="e.g. open with their latest launch or post; Salam for Gulf leads" />
             </Field>
-            <Field label="2 · Who am I?" htmlFor="b-w"><textarea id="b-w" value={b.who_am_i} onChange={(e) => set({ who_am_i: e.target.value })} placeholder="Who you are + one specific result" /></Field>
-            <Field label="3 · Offer" htmlFor="b-o"><textarea id="b-o" value={b.offer} onChange={(e) => set({ offer: e.target.value })} placeholder="Observation + low-risk offer or guarantee" /></Field>
-            <Field label="4 · Call to action" htmlFor="b-c"><textarea id="b-c" value={b.cta} onChange={(e) => set({ cta: e.target.value })} placeholder="One specific, easy ask" /></Field>
+            <Field label="2 · Who am I?" htmlFor="b-w"><textarea id="b-w" value={active.who_am_i} onChange={(e) => setActive({ who_am_i: e.target.value })} placeholder="Who you are + one specific result" /></Field>
+            <Field label="3 · Offer" htmlFor="b-o"><textarea id="b-o" value={active.offer} onChange={(e) => setActive({ offer: e.target.value })} placeholder="Observation + low-risk offer or guarantee" /></Field>
+            <Field label="4 · Call to action" htmlFor="b-c"><textarea id="b-c" value={active.cta} onChange={(e) => setActive({ cta: e.target.value })} placeholder="One specific, easy ask" /></Field>
           </>
         ) : (
           <>
             <Field label="Example subject" htmlFor="b-es" hint="Subjects are written in this style, or kept as is if nothing in it is lead-specific.">
-              <input id="b-es" value={b.example_subject} onChange={(e) => set({ example_subject: e.target.value })} placeholder="e.g. quick one Sarah" />
+              <input id="b-es" value={active.example_subject} onChange={(e) => setActive({ example_subject: e.target.value })} placeholder="e.g. quick one Sarah" />
             </Field>
             <Field label="Example email" htmlFor="b-ee" hint="The AI imitates its structure, tone and offer.">
-              <textarea id="b-ee" value={b.example_email} onChange={(e) => set({ example_email: e.target.value })} style={{ minHeight: 220 }} />
+              <textarea id="b-ee" value={active.example_email} onChange={(e) => setActive({ example_email: e.target.value })} style={{ minHeight: 220 }} />
             </Field>
           </>
         )}
         <Field label="Model emails" hint="Optional: past emails that got good results.">
           <div className="stack" style={{ gap: 8 }}>
-            {b.model_emails.map((m, i) => (
+            {active.model_emails.map((m, i) => (
               <div key={i} className="row" style={{ alignItems: "flex-start", flexWrap: "nowrap" }}>
-                <textarea value={m} aria-label={`Model email ${i + 1}`} onChange={(e) => set({ model_emails: b.model_emails.map((x, j) => (j === i ? e.target.value : x)) })} className="grow" />
-                <Button variant="ghost" size="sm" icon="x" aria-label="Remove model email" onClick={() => set({ model_emails: b.model_emails.filter((_, j) => j !== i) })} />
+                <textarea value={m} aria-label={`Model email ${i + 1}`} onChange={(e) => setActive({ model_emails: active.model_emails.map((x, j) => (j === i ? e.target.value : x)) })} className="grow" />
+                <Button variant="ghost" size="sm" icon="x" aria-label="Remove model email" onClick={() => setActive({ model_emails: active.model_emails.filter((_, j) => j !== i) })} />
               </div>
             ))}
-            <div><Button size="sm" icon="plus" onClick={() => set({ model_emails: [...b.model_emails, ""] })}>Add model email</Button></div>
+            <div><Button size="sm" icon="plus" onClick={() => setActive({ model_emails: [...active.model_emails, ""] })}>Add model email</Button></div>
           </div>
         </Field>
         {dirty && (
@@ -599,6 +925,123 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
             <Button size="sm" variant="primary" pending={saving} onClick={save}>Save brief</Button>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function AttachmentsCard({ campaignId, attachments, disabled, onChanged }: {
+  campaignId: number; attachments: Attachment[]; disabled: boolean; onChanged: () => void;
+}) {
+  const { data: libData, reload: reloadLib } = useData<{ attachments: Attachment[] }>("/api/attachments");
+  const [busy, setBusy] = useState(false);
+  const [pickId, setPickId] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const attachedIds = new Set(attachments.map((a) => a.id));
+  const available = (libData?.attachments ?? []).filter((a) => !attachedIds.has(a.id));
+
+  async function upload(file: File) {
+    setBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/attachments", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Upload failed");
+      await api(`/api/campaigns/${campaignId}/attachments`, { body: { attachmentId: data.attachment.id, includeInFollowups: false } });
+      toast.success(`Attached ${file.name}`);
+      await reloadLib();
+      onChanged();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  }
+
+  async function attachExisting(id: number) {
+    setBusy(true);
+    try {
+      await api(`/api/campaigns/${campaignId}/attachments`, { body: { attachmentId: id, includeInFollowups: false } });
+      setPickId("");
+      toast.success("Attachment added to campaign");
+      onChanged();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleFollowup(a: Attachment, includeInFollowups: boolean) {
+    setBusy(true);
+    try {
+      await api(`/api/campaigns/${campaignId}/attachments`, { body: { attachmentId: a.id, includeInFollowups } });
+      onChanged();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function detach(a: Attachment) {
+    setBusy(true);
+    try {
+      await api(`/api/campaigns/${campaignId}/attachments`, { method: "DELETE", body: { attachmentId: a.id } });
+      toast.success(`Removed ${a.name} from this campaign`);
+      onChanged();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h3>Attachments</h3>
+          <div className="card-sub">Sent with every first email in this campaign (max 10 MB per file). Saved files can be reused across campaigns.</div>
+        </div>
+        {busy && <Spinner />}
+      </div>
+      <div className="card-body stack">
+        {attachments.length === 0 ? (
+          <div className="muted small-text">No files attached to this campaign yet.</div>
+        ) : (
+          attachments.map((a) => (
+            <div key={a.id} className="stack" style={{ gap: 6, paddingBottom: 10, borderBottom: "1px solid var(--border)" }}>
+              <div className="row between" style={{ flexWrap: "nowrap" }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="cell-strong truncate">{a.name}</div>
+                  <div className="muted small-text truncate">{a.filename} · {fmtSize(a.size_bytes)}</div>
+                </div>
+                <Button size="sm" variant="ghost" icon="x" aria-label={`Remove ${a.name}`} disabled={disabled || busy} onClick={() => void detach(a)} />
+              </div>
+              <label className="check-label small-text">
+                <input type="checkbox" checked={Boolean(a.include_in_followups)} disabled={disabled || busy} onChange={(e) => void toggleFollowup(a, e.target.checked)} />
+                Also attach to follow-ups
+              </label>
+            </div>
+          ))
+        )}
+        <div className="row" style={{ gap: 8 }}>
+          <input ref={fileRef} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void upload(f); }} />
+          <Button size="sm" icon="plus" disabled={disabled || busy} onClick={() => fileRef.current?.click()}>Upload & attach</Button>
+          {available.length > 0 && (
+            <>
+              <select value={pickId} onChange={(e) => setPickId(e.target.value)} disabled={disabled || busy} style={{ flex: 1, minWidth: 140 }}>
+                <option value="">Attach a saved file…</option>
+                {available.map((a) => <option key={a.id} value={a.id}>{a.name} ({fmtSize(a.size_bytes)})</option>)}
+              </select>
+              {pickId && <Button size="sm" variant="primary" disabled={disabled || busy} onClick={() => void attachExisting(Number(pickId))}>Attach</Button>}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

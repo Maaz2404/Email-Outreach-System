@@ -53,7 +53,12 @@ function subjectLine(guide: string): string {
 If that is a finished subject line, use it exactly, only filling in lead details it asks for (e.g. their first name or company). If it is guidance, write a subject that follows it.`;
 }
 
-export function buildDraftMessages(brief: DraftingBrief, fields: Record<string, string>, senderFirstName: string): ChatMessage[] {
+export function buildDraftMessages(
+  brief: DraftingBrief,
+  fields: Record<string, string>,
+  senderFirstName: string,
+  instruction?: string,
+): ChatMessage[] {
   let instructions: string;
   if (brief.method === "four_step") {
     instructions = `Write the email in 4 parts, in this order. For parts 2-4, keep the meaning and tone of my notes but put it in your own words; never copy them word for word.
@@ -71,11 +76,12 @@ ${brief.example_subject.trim() ? `Subject: ${brief.example_subject.trim()}\n\n` 
       instructions += `
 Write a subject in the same style as the example's subject (same length and tone; keep it word for word if it has nothing lead-specific in it).`;
   }
+  const extra = instruction?.trim() ? `\n\nExtra instruction for this draft (follow carefully): ${instruction.trim()}` : "";
   return [
     { role: "system", content: STYLE_RULES },
     {
       role: "user",
-      content: `Sender first name: ${senderFirstName}\n\n${instructions}${modelEmailsBlock(brief.model_emails)}\n\nLead data:\n${leadBlock(fields)}`,
+      content: `Sender first name: ${senderFirstName}\n\n${instructions}${modelEmailsBlock(brief.model_emails)}${extra}\n\nLead data:\n${leadBlock(fields)}`,
     },
   ];
 }

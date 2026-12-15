@@ -1,0 +1,243 @@
+// Tests for attachments, link embedding, signatures, test email, reply thread context,
+// follow-up original email preview, auto business-hours timezone scheduling, and A/B testing.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SMTPServer } from "smtp-server";
+import { simpleParser, type ParsedMail } from "mailparser";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outreach-features-"));
+process.env.DATA_DIR = dir;
+process.env.APP_SECRET = "features-test-secret-0123456789";
+delete process.env.SHEET_ID;
+
+const { run, get } = await import("../lib/db.ts");
+const { resolveTimezone, businessWindows, randomTimesInWindows } = await import("../lib/timezone.ts");
+const { renderEmailContent, buildRaw } = await import("../lib/mail.ts");
+const { createMailbox, getMailbox } = await import("../lib/mailboxes.ts");
+const { saveAttachment, attachToCampaign, loadAttachmentsForEmail, deleteAttachment } = await import("../lib/attachments.ts");
+const { createCampaign, updateCampaign, setCampaignMailboxes, briefOf, getCampaign, schedule, campaignDetail } = await import("../lib/campaigns.ts");
+const { sendTestEmail } = await import("../lib/sender.ts");
+const { listReplies } = await import("../lib/replies.ts");
+const { followupReview } = await import("../lib/followups.ts");
+const { stats } = await import("../lib/stats.ts");
+const { buildDraftMessages } = await import("../lib/prompts.ts");
+const { savedLinks, setSavedLinks } = await import("../lib/settings.ts");
+
+const received: ParsedMail[] = [];
+let server: SMTPServer;
+let port = 0;
+
+before(async () => {
+  server = new SMTPServer({
+    secure: false,
+    authOptional: true,
+    disabledCommands: ["STARTTLS"],
+    onAuth(_auth, _session, cb) { cb(null, { user: "ok" }); },
+    onData(stream, _session, cb) {
+      simpleParser(stream).then((m) => { received.push(m); cb(); }, cb);
+    },
+  });
+  await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+  port = (server.server.address() as { port: number }).port;
+});
+
+after(async () => {
+  await new Promise<void>((res) => server.close(() => res()));
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows SQLite lock */ }
+});
+
+test("resolveTimezone maps US, AU, Gulf, UK, Pakistan states/cities accurately", () => {
+  assert.equal(resolveTimezone("Austin, TX").tz, "America/Chicago");
+  assert.equal(resolveTimezone("San Francisco, CA").tz, "America/Los_Angeles");
+  assert.equal(resolveTimezone("New York, NY").tz, "America/New_York");
+  assert.equal(resolveTimezone("Denver, CO").tz, "America/Denver");
+  assert.equal(resolveTimezone("Phoenix, AZ").tz, "America/Phoenix");
+  assert.equal(resolveTimezone("Honolulu, HI").tz, "Pacific/Honolulu");
+  assert.equal(resolveTimezone("Anchorage, AK").tz, "America/Anchorage");
+  assert.equal(resolveTimezone("Sydney, NSW, Australia").tz, "Australia/Sydney");
+  assert.equal(resolveTimezone("Perth, WA, Australia").tz, "Australia/Perth");
+  assert.equal(resolveTimezone("Brisbane, QLD").tz, "Australia/Brisbane");
+  assert.equal(resolveTimezone("Adelaide, SA, Australia").tz, "Australia/Adelaide");
+  assert.equal(resolveTimezone("Darwin, NT, Australia").tz, "Australia/Darwin");
+  assert.equal(resolveTimezone("Dubai, UAE").tz, "Asia/Dubai");
+  assert.equal(resolveTimezone("Riyadh, Saudi Arabia").tz, "Asia/Riyadh");
+  assert.equal(resolveTimezone("Doha, Qatar").tz, "Asia/Qatar");
+  assert.equal(resolveTimezone("London, UK").tz, "Europe/London");
+  assert.equal(resolveTimezone("Lahore, Pakistan").tz, "Asia/Karachi");
+  assert.deepEqual(resolveTimezone("Not found", "Europe/London"), { tz: "Europe/London", matched: false });
+});
+
+test("businessWindows & randomTimesInWindows place every send inside 09:00-17:00 lead local time", () => {
+  const start = new Date("2026-06-15T00:00:00Z");
+  const end = new Date("2026-06-17T00:00:00Z");
+  for (const tz of ["America/Los_Angeles", "America/New_York", "Australia/Sydney", "Australia/Perth", "Asia/Dubai", "Europe/London", "Asia/Karachi"]) {
+    const wins = businessWindows(start, end, tz, 9, 17);
+    assert.ok(wins.length >= 1, `expected business windows for ${tz}`);
+    const times = randomTimesInWindows(6, wins);
+    assert.equal(times.length, 6);
+    for (const t of times) {
+      assert.ok(t >= start && t <= end, `${tz}: time within overall period`);
+      const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hourCycle: "h23" }).format(t));
+      assert.ok(hour >= 9 && hour < 17, `${tz}: expected local hour 9..16, got ${hour} (${t.toISOString()})`);
+    }
+  }
+});
+
+test("renderEmailContent keeps plain text pure without links and builds clean multipart HTML with links & signature", () => {
+  const plain = renderEmailContent("Hey Ali,\n\nQuick question.", "Maaz");
+  assert.equal(plain.html, undefined, "no HTML part when no links exist");
+  assert.equal(plain.text, "Hey Ali,\n\nQuick question.\n\nMaaz");
+
+  const linked = renderEmailContent("Check out [this 2-min Loom](https://loom.com/abc)!", "Maaz\n[Synconnekt](https://synconnekt.com)");
+  assert.ok(linked.text.includes("this 2-min Loom (https://loom.com/abc)"));
+  assert.ok(linked.text.includes("Synconnekt (https://synconnekt.com)"));
+  assert.ok(linked.html?.includes('<a href="https://loom.com/abc">this 2-min Loom</a>'));
+  assert.ok(linked.html?.includes('<a href="https://synconnekt.com">Synconnekt</a>'));
+});
+
+test("savedLinks persists and validates URLs", () => {
+  assert.deepEqual(savedLinks(), []);
+  setSavedLinks([{ label: "Calendar", url: "https://cal.com/maaz" }]);
+  assert.deepEqual(savedLinks(), [{ label: "Calendar", url: "https://cal.com/maaz" }]);
+  assert.throws(() => setSavedLinks([{ label: "Bad", url: "not-a-url" }]), /Invalid URL/);
+});
+
+test("attachments, signatures, link embedding, and sendTestEmail work end-to-end", async () => {
+  const mbId = createMailbox({
+    email: "sender@features.test",
+    password: "pw",
+    smtp_host: "127.0.0.1",
+    smtp_port: port,
+    smtp_secure: false,
+    imap_host: "127.0.0.1",
+    imap_port: 1,
+    signature: "Maaz Ahmad\n[Portfolio](https://synconnekt.com)",
+  });
+  const cid = createCampaign("Attach & Link Campaign");
+  setCampaignMailboxes(cid, [mbId]);
+
+  const att = saveAttachment({
+    name: "Deck",
+    filename: "deck.pdf",
+    mimeType: "application/pdf",
+    content: Buffer.from("%PDF-1.4 fake pdf"),
+  });
+  attachToCampaign(cid, att.id, false);
+  assert.equal(loadAttachmentsForEmail(cid, "first").length, 1);
+  assert.equal(loadAttachmentsForEmail(cid, "followup").length, 0);
+  attachToCampaign(cid, att.id, true);
+  assert.equal(loadAttachmentsForEmail(cid, "followup").length, 1);
+
+  const emailId = run(
+    `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status)
+     VALUES (?, 'first', 'Tab', 'k1', 'Acme', 'Ali', 'ali@acme.test', 'quick one', 'See [our deck](https://example.com/deck).', 'draft')`,
+    cid,
+  ).lastInsertRowid;
+
+  const beforeCount = received.length;
+  const res = await sendTestEmail(emailId, "me@myself.test");
+  assert.equal(res.from, "sender@features.test");
+  assert.equal(res.to, "me@myself.test");
+  assert.equal(res.attachments, 1);
+  assert.equal(received.length, beforeCount + 1);
+
+  const msg = received[received.length - 1];
+  assert.equal(msg.subject, "[TEST] quick one");
+  assert.ok(String(msg.html).includes('<a href="https://example.com/deck">our deck</a>'));
+  assert.ok(String(msg.html).includes('<a href="https://synconnekt.com">Portfolio</a>'));
+  assert.equal(msg.attachments.length, 1);
+  assert.equal(msg.attachments[0].filename, "deck.pdf");
+
+  // Original draft must remain untouched in 'draft' status
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", emailId)!.status, "draft");
+
+  // buildRaw respects pure plain-text when no signature & no links
+  const mbPlain = getMailbox(createMailbox({
+    email: "plain@features.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1,
+  }))!;
+  const { raw } = await buildRaw(mbPlain, { to: "x@y.test", subject: "hi", text: "plain only" });
+  assert.equal(raw.toString("utf8").includes("text/html"), false);
+
+  deleteAttachment(att.id);
+});
+
+test("A/B testing brief variants, auto-business-hours schedule, thread context, and steerable regen", () => {
+  const mbId = createMailbox({
+    email: "ab@features.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1,
+  });
+  const cid = createCampaign("AB Campaign");
+  setCampaignMailboxes(cid, [mbId]);
+  updateCampaign(cid, {
+    subject_guide: "Subject A",
+    offer: "Offer A",
+    ab_enabled: true,
+    variant_b: { method: "four_step", subject_guide: "Subject B", offer: "Offer B", personalisation: "", who_am_i: "", cta: "", example_email: "", example_subject: "", model_emails: [] },
+  });
+
+  const c = getCampaign(cid);
+  assert.equal(briefOf(c, "A").subject_guide, "Subject A");
+  assert.equal(briefOf(c, "B").subject_guide, "Subject B");
+
+  // Steerable prompt includes extra instruction
+  const msgs = buildDraftMessages(briefOf(c, "B"), { Organization: "Acme" }, "Maaz", "make it under 60 words");
+  assert.ok(msgs[1].content.includes("make it under 60 words"));
+
+  // Seed 2 confirmed leads in different time zones (New York & Dubai) and schedule with auto business hours
+  const e1 = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, lead_location, variant, to_addr, subject, body, status)
+     VALUES (?, ?, 'first', 'Tab', 'ab1', 'NY Co', 'Sam', 'New York, NY', 'A', 'sam@ny.test', 'hi', 'body', 'confirmed')`,
+    cid, mbId,
+  ).lastInsertRowid;
+  const e2 = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, lead_location, variant, to_addr, subject, body, status)
+     VALUES (?, ?, 'first', 'Tab', 'ab2', 'DXB Co', 'Omar', 'Dubai, UAE', 'B', 'omar@dxb.test', 'hi', 'body', 'confirmed')`,
+    cid, mbId,
+  ).lastInsertRowid;
+
+  const start = new Date(Date.now() + 60_000);
+  const end = new Date(start.getTime() + 48 * 3600_000);
+  const sch = schedule(cid, start.toISOString(), end.toISOString(), true, false, { businessHours: true, fallbackTz: "Asia/Karachi" });
+  assert.equal(sch.applied, true);
+
+  const row1 = get<{ scheduled_at: string }>("SELECT scheduled_at FROM emails WHERE id = ?", e1)!;
+  const row2 = get<{ scheduled_at: string }>("SELECT scheduled_at FROM emails WHERE id = ?", e2)!;
+  const hNy = Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" }).format(new Date(row1.scheduled_at)));
+  const hDxb = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Dubai", hour: "2-digit", hourCycle: "h23" }).format(new Date(row2.scheduled_at)));
+  assert.ok(hNy >= 9 && hNy < 17, `NY lead scheduled at local hour ${hNy}`);
+  assert.ok(hDxb >= 9 && hDxb < 17, `Dubai lead scheduled at local hour ${hDxb}`);
+
+  // Mark both sent, add a reply to Variant B and a follow-up to Variant A
+  run("UPDATE emails SET status = 'sent', sent_at = datetime('now') WHERE id IN (?, ?)", e1, e2);
+  run(
+    `INSERT INTO replies (mailbox_id, email_id, lead_tab, lead_key, lead_org, kind, from_addr, subject, body_text, message_id, received_at, category)
+     VALUES (?, ?, 'Tab', 'ab2', 'DXB Co', 'reply', 'omar@dxb.test', 'Re: hi', 'Interested!', '<rep-ab2>', datetime('now'), 'interested')`,
+    mbId, e2,
+  );
+  run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, prepared)
+     VALUES (?, ?, 'followup', ?, 'Tab', 'ab1', 'NY Co', 'Sam', 'sam@ny.test', 'Re: hi', 'nudge', 'draft', 1)`,
+    cid, mbId, e1,
+  );
+
+  // Reply thread context includes the original sent email
+  const reps = listReplies("all");
+  const rep = reps.find((r) => r.from_addr === "omar@dxb.test")!;
+  assert.equal(rep.sent_emails.length, 1);
+  assert.equal(rep.sent_emails[0].body, "body");
+
+  // Follow-up review includes parent_body & parent_subject
+  const fus = followupReview();
+  const fu = fus.find((f) => f.parent_email_id === e1)!;
+  assert.equal(fu.parent_body, "body");
+  assert.equal(fu.parent_subject, "hi");
+
+  // A/B stats appear in both stats() and campaignDetail()
+  const st = stats();
+  assert.ok(st.byVariant.some((r) => r.label.includes("Variant A") && r.sent === 1 && r.replied === 0));
+  assert.ok(st.byVariant.some((r) => r.label.includes("Variant B") && r.sent === 1 && r.replied === 1 && r.positive === 1));
+  const detail = campaignDetail(cid);
+  assert.equal(detail.abStats.length, 2);
+});

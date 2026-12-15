@@ -1,8 +1,9 @@
 "use client";
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { api, fmtDate, fmtRel, plural, useData, usePending } from "@/components/api";
 import { Avatar } from "@/components/avatar";
 import { Icon } from "@/components/icons";
+import { LinkInsertButton } from "@/components/LinkInsert";
 import {
   Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, FitBadge, PageHeader, Segmented, SkeletonCards, Spinner, Tabs, toast,
 } from "@/components/ui";
@@ -18,7 +19,7 @@ interface MailboxLineup {
 interface Followup {
   id: number; parent_email_id: number; lead_org: string; lead_name: string; to_addr: string; subject: string; body: string;
   status: string; scheduled_at: string | null; sent_at: string | null; last_error: string | null; prepared: number;
-  mailbox_email: string | null; parent_sent_at: string | null; deferrals: number;
+  mailbox_email: string | null; parent_sent_at: string | null; parent_subject: string | null; parent_body: string | null; deferrals: number;
 }
 interface Settings { prompt: string; windowStart: string; windowEnd: string }
 interface Data { settings: Settings; mailboxes: MailboxLineup[]; removed: Entry[]; review: Followup[] }
@@ -316,6 +317,7 @@ function LineupTable({ m, act, pend }: { m: MailboxLineup; act: Act; pend: Pend 
 function FollowupCard({ f, act, pend, when, blocked, dayWord, body, onBody, onSaved }: { f: Followup; act: Act; pend: Pend; when: When; blocked: boolean; dayWord: string; body: string; onBody: (b: string) => void; onSaved: () => void }) {
   const dirty = body !== f.body;
   const busy = ["save", "regen", "confirm", "discard", "remove"].some((k) => pend.is(`${k}:${f.id}`));
+  const taRef = useRef<HTMLTextAreaElement>(null);
   const head = (
     <div className="row tight" style={{ minWidth: 0, flexWrap: "nowrap" }}>
       <Avatar name={f.lead_org || f.to_addr} size={30} />
@@ -330,10 +332,19 @@ function FollowupCard({ f, act, pend, when, blocked, dayWord, body, onBody, onSa
     <div className="email-card" aria-busy={busy || undefined}>
       <div className="row between" style={{ alignItems: "flex-start" }}>
         {head}
-        {dirty && <span className="pill warn"><span className="dot" />Edited</span>}
+        <div className="row tight">
+          <LinkInsertButton textareaRef={taRef} value={body} onChange={onBody} />
+          {dirty && <span className="pill warn"><span className="dot" />Edited</span>}
+        </div>
       </div>
+      {f.parent_body && (
+        <details className="mt-2" style={{ background: "var(--surface-2)", borderRadius: "var(--r-sm)", padding: "8px 10px" }}>
+          <summary className="small-text muted" style={{ cursor: "pointer" }}>Original email{f.parent_subject ? ` · ${f.parent_subject}` : ""}</summary>
+          <div className="email-body mt-2">{f.parent_body}</div>
+        </details>
+      )}
       {f.last_error && <div className="mt-2"><ErrorBar error={f.last_error} /></div>}
-      <textarea value={body} onChange={(e) => onBody(e.target.value)} style={{ minHeight: 120, marginTop: 10 }} aria-label={`Follow-up to ${f.lead_name}`} />
+      <textarea ref={taRef} value={body} onChange={(e) => onBody(e.target.value)} style={{ minHeight: 120, marginTop: 10 }} aria-label={`Follow-up to ${f.lead_name}`} />
       <div className="row between mt-2">
         <div className="row">
           {f.prepared === 1 && <Button size="sm" icon="refresh" pending={pend.is(`regen:${f.id}`)} disabled={busy}

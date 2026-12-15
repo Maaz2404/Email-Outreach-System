@@ -1,6 +1,8 @@
 // Sends one due email and records the outcome (DB + sheet tracking fields).
 import { all, get, run, nowIso, type EmailRow, type MailboxRow } from "./db.ts";
 import { appendToSent, buildRaw, classifySendError, sendRaw } from "./mail.ts";
+import { loadAttachmentsForEmail } from "./attachments.ts";
+import { isValidEmail, normalizeEmail } from "./leadIdentity.ts";
 import { nextRetryAt } from "./schedule.ts";
 import { addSuppression, isSuppressed } from "./suppression.ts";
 import { markMailboxError } from "./mailboxes.ts";
@@ -38,10 +40,11 @@ export async function sendEmail(e: EmailRow): Promise<"sent" | "retry" | "failed
   if (run("UPDATE emails SET status = 'sending' WHERE id = ? AND status = 'scheduled'", e.id).changes === 0) return "skipped";
 
   const { inReplyTo, references } = threadOf(e);
+  const attachments = loadAttachmentsForEmail(e.campaign_id, e.kind);
   let raw: Buffer;
   let messageId: string;
   try {
-    ({ raw, messageId } = await buildRaw(mb, { to: e.to_addr, subject: e.subject, text: e.body, inReplyTo, references }));
+    ({ raw, messageId } = await buildRaw(mb, { to: e.to_addr, subject: e.subject, text: e.body, inReplyTo, references, attachments }));
     await sendRaw(mb, e.to_addr, raw);
   } catch (err) {
     const kind = classifySendError(err);
@@ -108,6 +111,43 @@ export async function sendDue(now: Date = new Date()): Promise<void> {
       console.error(`[send] #${e.id} crashed:`, err);
     }
   }
+}
+
+/** Send a test copy of an email (with links, signature, and attachments) to your own address. */
+export async function sendTestEmail(
+  emailId: number,
+  toAddr: string,
+  opts?: { mailboxId?: number; subject?: string; body?: string },
+): Promise<{ from: string; to: string; attachments: number }> {
+  const to = normalizeEmail(toAddr);
+  if (!isValidEmail(to)) throw new Error("Enter a valid recipient email address");
+  const e = get<EmailRow>("SELECT * FROM emails WHERE id = ?", emailId);
+  if (!e) throw new Error("Email not found");
+  let mb: MailboxRow | undefined;
+  if (opts?.mailboxId) {
+    mb = get<MailboxRow>("SELECT * FROM mailboxes WHERE id = ?", opts.mailboxId);
+  } else if (e.mailbox_id) {
+    mb = get<MailboxRow>("SELECT * FROM mailboxes WHERE id = ?", e.mailbox_id);
+  } else {
+    mb = get<MailboxRow>(
+      `SELECT m.* FROM campaign_mailboxes cm JOIN mailboxes m ON m.id = cm.mailbox_id
+       WHERE cm.campaign_id = ? AND m.status = 'ok' ORDER BY m.id LIMIT 1`,
+      e.campaign_id,
+    ) ?? get<MailboxRow>("SELECT * FROM mailboxes WHERE status = 'ok' ORDER BY id LIMIT 1");
+  }
+  if (!mb) throw new Error("No healthy mailbox available to send the test email");
+  const subject = (opts?.subject ?? e.subject).trim() || "(no subject)";
+  const body = (opts?.body ?? e.body).trim();
+  if (!body) throw new Error("Email body is empty");
+  const attachments = loadAttachmentsForEmail(e.campaign_id, e.kind);
+  const { raw } = await buildRaw(mb, {
+    to,
+    subject: `[TEST] ${subject}`,
+    text: body,
+    attachments,
+  });
+  await sendRaw(mb, to, raw);
+  return { from: mb.email, to, attachments: attachments.length };
 }
 
 /** An email left in 'sending' by a crash may or may not have gone out: never resend blindly. */
