@@ -8,13 +8,13 @@ import { Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, Modal, MoreM
 
 interface Mailbox {
   id: number; label: string; email: string; display_name: string; smtp_host: string; smtp_port: number; smtp_secure: number;
-  imap_host: string; imap_port: number; username: string; save_to_sent: number; status: string; last_error: string | null;
+  imap_host: string; imap_port: number; username: string; imap_username: string | null; has_imap_password: boolean; save_to_sent: number; status: string; last_error: string | null;
   imap_last_poll: string | null; campaigns: { id: number; name: string }[];
   daily_limit: number; followup_share: number; hard_cap: number | null; sent_today: number; followups_sent_today: number; planned_today: number;
 }
 type Preset = { smtp_host: string; smtp_port: number; smtp_secure: number; imap_host: string; imap_port: number; save_to_sent: number };
 
-const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", save_to_sent: 0, daily_limit: 30, followup_share: 15, hard_cap: null as number | null };
+const EMPTY = { label: "", email: "", display_name: "Maaz Ahmad", smtp_host: "", smtp_port: 465, smtp_secure: 1, imap_host: "", imap_port: 993, username: "", password: "", separate_imap: false, imap_username: "", imap_password: "", has_imap_password: false, save_to_sent: 0, daily_limit: 30, followup_share: 15, hard_cap: null as number | null };
 type Form = typeof EMPTY & { id?: number };
 
 export default function MailboxesPage() {
@@ -74,12 +74,12 @@ export default function MailboxesPage() {
                     <Avatar name={m.email} size={36} round />
                     <div style={{ minWidth: 0 }}>
                       <div className="cell-strong truncate">{m.email}</div>
-                      <div className="card-sub truncate">{m.display_name}{m.label && m.label !== m.email ? ` · ${m.label}` : ""}</div>
+                      <div className="card-sub truncate">{m.display_name}{m.label && m.label !== m.email ? ` · ${m.label}` : ""}{m.imap_username && m.imap_username !== m.email ? ` · IMAP: ${m.imap_username}` : ""}</div>
                     </div>
                   </div>
                   <MoreMenu items={[
                     { label: m.status === "error" ? "Test & re-enable" : "Test connection", icon: "refresh", onClick: () => void test(m.id) },
-                    { label: "Edit settings", icon: "edit", onClick: () => setForm({ ...EMPTY, ...m, password: "" }) },
+                    { label: "Edit settings", icon: "edit", onClick: () => setForm({ ...EMPTY, ...m, password: "", separate_imap: Boolean(m.imap_username || m.has_imap_password), imap_username: m.imap_username ?? "", imap_password: "", has_imap_password: m.has_imap_password }) },
                     "sep",
                     { label: "Delete mailbox…", icon: "trash", danger: true, onClick: () => void remove(m) },
                   ]} />
@@ -123,6 +123,10 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
   const problems: string[] = [];
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email.trim())) problems.push("Enter a valid email address.");
   if (!editing && !f.password) problems.push("Enter the password or app password.");
+  if (f.separate_imap) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.imap_username.trim())) problems.push("Enter a valid IMAP email address.");
+    if (!f.has_imap_password && !f.imap_password) problems.push("Enter the IMAP password or app password.");
+  }
   if (!f.smtp_host.trim() || !f.imap_host.trim()) problems.push("Pick a provider or fill in the SMTP and IMAP hosts.");
   if (!(f.smtp_port > 0) || !(f.imap_port > 0)) problems.push("Ports must be numbers.");
   if (!(f.daily_limit >= 1)) problems.push("Daily limit must be at least 1.");
@@ -134,8 +138,15 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
     setBusy(true);
     setErr(null);
     try {
-      const { id, ...body } = f;
-      const payload = { ...body, username: body.username || body.email, password: body.password || undefined };
+      const { id, has_imap_password: _, ...body } = f;
+      const payload = {
+        ...body,
+        username: body.username || body.email,
+        password: body.password || undefined,
+        separate_imap: body.separate_imap,
+        imap_username: body.separate_imap ? body.imap_username.trim() : null,
+        imap_password: body.separate_imap ? (body.imap_password || undefined) : null,
+      };
       if (id) {
         await api(`/api/mailboxes/${id}`, { method: "PATCH", body: payload });
         toast.success("Mailbox saved");
@@ -180,6 +191,23 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
           <Field label="Label" htmlFor="mb-lb" hint="Optional, for your own reference."><input id="mb-lb" value={f.label} onChange={(e) => set({ label: e.target.value })} /></Field>
         </div>
 
+        <div className="field">
+          <label className="check-label">
+            <input type="checkbox" checked={f.separate_imap} onChange={(e) => set({ separate_imap: e.target.checked })} />
+            Set separate IMAP settings
+          </label>
+          <div className="hint">Use a different email and app password for IMAP when SMTP and IMAP are on different servers.</div>
+        </div>
+
+        {f.separate_imap && (
+          <div className="grid2" style={{ gap: "0 16px" }}>
+            <Field label="IMAP email" htmlFor="mb-iu"><input id="mb-iu" type="email" value={f.imap_username} onChange={(e) => set({ imap_username: e.target.value })} autoComplete="off" /></Field>
+            <Field label="IMAP password / app password" htmlFor="mb-ipw" hint={editing && f.has_imap_password ? "Leave blank to keep the current one." : "Stored encrypted."}>
+              <input id="mb-ipw" type="password" value={f.imap_password} onChange={(e) => set({ imap_password: e.target.value })} autoComplete="new-password" />
+            </Field>
+          </div>
+        )}
+
         <h4 className="muted" style={{ fontSize: 11.5, textTransform: "uppercase", letterSpacing: "0.05em", margin: "8px 0 12px" }}>Sending limits</h4>
         <div className="grid3">
           <Field label="Daily limit" htmlFor="mb-dl" hint="Warns above this many per Pakistan day."><input id="mb-dl" type="number" min={1} value={f.daily_limit} onChange={(e) => set({ daily_limit: Number(e.target.value) })} /></Field>
@@ -187,7 +215,7 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
           <Field label="Follow-up share" htmlFor="mb-fs" hint="Follow-ups drafted per day."><input id="mb-fs" type="number" min={0} value={f.followup_share} onChange={(e) => set({ followup_share: Number(e.target.value) })} /></Field>
         </div>
 
-        <details open={editing || preset === "custom"} className="mt-2">
+        <details open={editing || preset === "custom" || f.separate_imap} className="mt-2">
           <summary>Server settings</summary>
           <div className="grid2 mt-3" style={{ gap: "0 16px" }}>
             <Field label="SMTP host" htmlFor="mb-sh"><input id="mb-sh" value={f.smtp_host} onChange={(e) => set({ smtp_host: e.target.value })} /></Field>
@@ -197,7 +225,7 @@ function MailboxForm({ initial, presets, onClose, onSaved }: { initial: Form; pr
             </div>
             <Field label="IMAP host" htmlFor="mb-ih"><input id="mb-ih" value={f.imap_host} onChange={(e) => set({ imap_host: e.target.value })} /></Field>
             <Field label="IMAP port" htmlFor="mb-ip"><input id="mb-ip" className="narrow" type="number" value={f.imap_port} onChange={(e) => set({ imap_port: Number(e.target.value) })} /></Field>
-            <Field label="Login username" htmlFor="mb-un" hint="Defaults to the email address."><input id="mb-un" value={f.username} onChange={(e) => set({ username: e.target.value })} autoComplete="off" /></Field>
+            <Field label="Login username" htmlFor="mb-un" hint={f.separate_imap ? "Defaults to the SMTP email address." : "Defaults to the email address."}><input id="mb-un" value={f.username} onChange={(e) => set({ username: e.target.value })} autoComplete="off" /></Field>
             <Field label="Sent folder">
               <label className="check-label" style={{ minHeight: 34 }}><input type="checkbox" checked={Boolean(f.save_to_sent)} onChange={(e) => set({ save_to_sent: e.target.checked ? 1 : 0 })} /> Copy sent emails into Sent over IMAP</label>
               <div className="hint">On for Hostinger; Gmail does this itself.</div>

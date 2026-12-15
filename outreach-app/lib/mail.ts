@@ -23,12 +23,19 @@ function smtp(mb: MailboxRow) {
   });
 }
 
+export function imapAuth(mb: Pick<MailboxRow, "username" | "password_enc" | "imap_username" | "imap_password_enc">): { user: string; pass: string } {
+  return {
+    user: mb.imap_username || mb.username,
+    pass: decrypt(mb.imap_password_enc || mb.password_enc),
+  };
+}
+
 function imap(mb: MailboxRow): ImapFlow {
   return new ImapFlow({
     host: mb.imap_host,
     port: mb.imap_port,
     secure: true,
-    auth: { user: mb.username, pass: password(mb) },
+    auth: imapAuth(mb),
     logger: false,
     socketTimeout: 60_000,
   });

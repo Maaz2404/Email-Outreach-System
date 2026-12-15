@@ -15,7 +15,8 @@ process.env.APP_SECRET = "flow-test-secret-0123456789";
 delete process.env.SHEET_ID;
 
 const { all, get, run } = await import("../lib/db.ts");
-const { createMailbox } = await import("../lib/mailboxes.ts");
+const { createMailbox, getMailbox, listMailboxes, updateMailbox } = await import("../lib/mailboxes.ts");
+const { imapAuth } = await import("../lib/mail.ts");
 const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup, updateCampaign, getCampaign, campaignMailboxIds, discardAllDrafts, forgetLeads } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
 const { processInbound } = await import("../lib/replies.ts");
@@ -227,4 +228,54 @@ test("Weighted mailbox split (60:40) and changing split anytime", () => {
   // changing split anytime rebalances confirmed (unscheduled) emails immediately
   setCampaignMailboxes(cid, [mbA, mbB], { [mbA]: 80, [mbB]: 20 });
   assert.deepEqual(countByMb(), { [mbA]: 8, [mbB]: 2 }, "updating to 80:20 rebalances confirmed emails to 8 and 2");
+});
+
+test("Separate IMAP credentials: create, mask in list, preserve on edit, clear on disable", () => {
+  // validation when separate_imap is enabled
+  assert.throws(
+    () => createMailbox({ email: "bad1@smtp.test", password: "smtp-pw", smtp_host: "smtp.a.test", imap_host: "imap.b.test", separate_imap: true, imap_username: "", imap_password: "imap-pw" }),
+    /IMAP email is required/,
+  );
+  assert.throws(
+    () => createMailbox({ email: "bad2@smtp.test", password: "smtp-pw", smtp_host: "smtp.a.test", imap_host: "imap.b.test", separate_imap: true, imap_username: "inbox@imap.test", imap_password: "" }),
+    /IMAP password/,
+  );
+
+  // create with separate IMAP credentials
+  const id = createMailbox({
+    email: "sender@smtp.test",
+    password: "smtp-secret",
+    smtp_host: "smtp.hostinger.com",
+    imap_host: "imap.gmail.com",
+    separate_imap: true,
+    imap_username: "inbox@gmail.test",
+    imap_password: "gmail-app-password",
+  });
+
+  const row = getMailbox(id)!;
+  assert.deepEqual(imapAuth(row), { user: "inbox@gmail.test", pass: "gmail-app-password" });
+
+  const pub = listMailboxes().find((m) => m.id === id)!;
+  assert.equal(pub.imap_username, "inbox@gmail.test");
+  assert.equal(pub.has_imap_password, true);
+  assert.equal("imap_password_enc" in pub, false, "encrypted IMAP password must never be exposed");
+  assert.equal("password_enc" in pub, false, "encrypted SMTP password must never be exposed");
+
+  // editing without re-entering IMAP password preserves the stored one
+  updateMailbox(id, { separate_imap: true, imap_username: "inbox2@gmail.test" });
+  assert.deepEqual(imapAuth(getMailbox(id)!), { user: "inbox2@gmail.test", pass: "gmail-app-password" });
+
+  // disabling separate IMAP falls back to SMTP credentials
+  updateMailbox(id, { separate_imap: false });
+  const cleared = getMailbox(id)!;
+  assert.equal(cleared.imap_username, null);
+  assert.equal(cleared.imap_password_enc, null);
+  assert.deepEqual(imapAuth(cleared), { user: "sender@smtp.test", pass: "smtp-secret" });
+  assert.equal(listMailboxes().find((m) => m.id === id)!.has_imap_password, false);
+
+  // re-enabling separate IMAP requires a new IMAP password since the old one was cleared
+  assert.throws(
+    () => updateMailbox(id, { separate_imap: true, imap_username: "inbox@gmail.test" }),
+    /IMAP password/,
+  );
 });

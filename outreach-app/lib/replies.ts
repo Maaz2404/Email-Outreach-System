@@ -166,7 +166,11 @@ export async function processInbound(mb: MailboxRow, p: ParsedMail, uid: number,
 }
 
 export async function pollMailbox(mb: MailboxRow): Promise<number> {
-  const own = new Set(all<{ email: string }>("SELECT email FROM mailboxes").map((r) => r.email));
+  const own = new Set(
+    all<{ email: string; imap_username: string | null }>("SELECT email, imap_username FROM mailboxes")
+      .flatMap((r) => [r.email, r.imap_username ? normalizeEmail(r.imap_username) : null])
+      .filter((x): x is string => Boolean(x)),
+  );
   let res;
   try {
     res = await fetchNewInbox(mb);

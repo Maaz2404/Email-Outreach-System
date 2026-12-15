@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL DEFAULT 993,
   username TEXT NOT NULL,
   password_enc TEXT NOT NULL,
+  imap_username TEXT,
+  imap_password_enc TEXT,
   save_to_sent INTEGER NOT NULL DEFAULT 0,
   daily_limit INTEGER NOT NULL DEFAULT 30,    -- Daily limit (GLOSSARY.md)
   followup_share INTEGER NOT NULL DEFAULT 15, -- Follow-up share of the Daily limit
@@ -129,6 +131,8 @@ function migrate(d: DatabaseSync): void {
   add("mailboxes", "daily_limit", "INTEGER NOT NULL DEFAULT 30");
   add("mailboxes", "followup_share", "INTEGER NOT NULL DEFAULT 15");
   add("mailboxes", "hard_cap", "INTEGER"); // NULL = no cap: the Daily limit only warns
+  add("mailboxes", "imap_username", "TEXT");
+  add("mailboxes", "imap_password_enc", "TEXT");
   add("emails", "prepared", "INTEGER NOT NULL DEFAULT 0");
   add("emails", "deferrals", "INTEGER NOT NULL DEFAULT 0");
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
@@ -174,6 +178,7 @@ export interface MailboxRow {
   id: number; label: string; email: string; display_name: string;
   smtp_host: string; smtp_port: number; smtp_secure: number;
   imap_host: string; imap_port: number; username: string; password_enc: string;
+  imap_username: string | null; imap_password_enc: string | null;
   save_to_sent: number; daily_limit: number; followup_share: number; hard_cap: number | null; status: string; last_error: string | null;
   imap_uidvalidity: string | null; imap_last_uid: number | null; imap_last_poll: string | null;
   created_at: string;
