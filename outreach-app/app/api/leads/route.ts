@@ -1,7 +1,7 @@
 import { handle, body } from "@/lib/http.ts";
 import { deleteLeads, readLeadList, writeLeadFields } from "@/lib/sheets.ts";
 import { forgetLeads } from "@/lib/campaigns.ts";
-import { EDITABLE_COLUMNS, TRACKING_COLUMNS, COL } from "@/lib/sheetSchema.ts";
+import { EDITABLE_COLUMNS, TRACKING_COLUMNS, COL, trackingColumnsFor } from "@/lib/sheetSchema.ts";
 import { all } from "@/lib/db.ts";
 import { isValidEmail } from "@/lib/leadIdentity.ts";
 
@@ -18,7 +18,7 @@ export const GET = handle(async (req: Request) => {
   );
   const app: Record<string, { status: string; campaign: string }> = {};
   for (const r of rows) app[r.lead_key] = { status: r.status, campaign: r.campaign };
-  return { header: list.header, leads: list.leads, app, editable: [...EDITABLE_COLUMNS], tracking: TRACKING_COLUMNS };
+  return { header: list.header, leads: list.leads, app, editable: [...EDITABLE_COLUMNS], tracking: trackingColumnsFor(list.headerMap) };
 });
 
 export const PATCH = handle(async (req: Request) => {

@@ -15,7 +15,7 @@ import {
 
 interface BriefFields {
   method: "four_step" | "example"; personalisation: string; who_am_i: string; offer: string; cta: string;
-  example_email: string; subject_guide: string; example_subject: string; model_emails: string[];
+  example_email: string; subject_guide: string; example_subject: string; model_emails: string[]; signature?: string;
 }
 interface Campaign extends BriefFields {
   id: number; name: string; ab_enabled: boolean; variant_b: BriefFields; status: string; period_start: string | null; period_end: string | null;
@@ -162,6 +162,8 @@ export default function CampaignPage({ params }: { params: Promise<{ id: string 
         <DraftsView
           drafts={drafts}
           abEnabled={c.ab_enabled}
+          campaignSigA={c.signature ?? ""}
+          campaignSigB={c.variant_b?.signature ?? ""}
           attachments={data.attachments ?? []}
           mailboxes={(mbData?.mailboxes ?? []).filter((m) => data.mailboxIds.includes(m.id))}
           url={url}
@@ -226,9 +228,9 @@ const CONTEXT_FIELDS: [string, string][] = [
 ];
 
 function DraftsView({
-  drafts, abEnabled, attachments, mailboxes, url, act, pend,
+  drafts, abEnabled, campaignSigA, campaignSigB, attachments, mailboxes, url, act, pend,
 }: {
-  drafts: Email[]; abEnabled: boolean; attachments: Attachment[]; mailboxes: Mailbox[]; url: string; act: Act; pend: Pend;
+  drafts: Email[]; abEnabled: boolean; campaignSigA: string; campaignSigB: string; attachments: Attachment[]; mailboxes: Mailbox[]; url: string; act: Act; pend: Pend;
 }) {
   const [sel, setSel] = useState<number | null>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
@@ -375,7 +377,9 @@ function DraftsView({
   const busyCur = cur && (pend.is(`confirm:${cur.id}`) || pend.is(`discard:${cur.id}`) || pend.is(`regen:${cur.id}`));
   const lint = edit ? lintDraft(edit.subject, edit.body) : null;
   const ctxFields = cur ? ctxCache[cur.id] : undefined;
-  const sigPreview = mailboxes.find((m) => m.signature?.trim())?.signature?.trim() ?? "";
+  const campSig = cur?.variant === "B" && abEnabled ? (campaignSigB.trim() || campaignSigA.trim()) : campaignSigA.trim();
+  const sigPreview = campSig || (mailboxes.find((m) => m.signature?.trim())?.signature?.trim() ?? "");
+  const sigSource = campSig ? "Campaign signature" : "Mailbox signature";
   const activeAttachments = cur ? attachments.filter((a) => cur.kind === "first" || Boolean(a.include_in_followups)) : [];
 
   return (
@@ -474,7 +478,7 @@ function DraftsView({
                   <textarea ref={bodyRef} className="body" value={edit.body} aria-label="Email body" onChange={(e) => setEdit({ ...edit, body: e.target.value })} />
                   {sigPreview && (
                     <div className="mt-2 small-text muted" style={{ borderTop: "1px dashed var(--border)", paddingTop: 8, whiteSpace: "pre-wrap" }}>
-                      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 2 }}>Mailbox signature preview</div>
+                      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 2 }}>{sigSource} preview</div>
                       {sigPreview}
                     </div>
                   )}
@@ -799,6 +803,12 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const pRef = useRef<HTMLTextAreaElement>(null);
+  const wRef = useRef<HTMLTextAreaElement>(null);
+  const oRef = useRef<HTMLTextAreaElement>(null);
+  const cRef = useRef<HTMLTextAreaElement>(null);
+  const eeRef = useRef<HTMLTextAreaElement>(null);
+  const sigRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { setB(campaign); setDirty(false); setTab("A"); }, [campaign.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = (patch: Partial<Campaign>) => { setB((x) => ({ ...x, ...patch })); setDirty(true); };
 
@@ -817,7 +827,8 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
       ...x,
       variant_b: {
         method: x.method, personalisation: x.personalisation, who_am_i: x.who_am_i, offer: x.offer, cta: x.cta,
-        example_email: x.example_email, subject_guide: x.subject_guide, example_subject: x.example_subject, model_emails: [...x.model_emails],
+        example_email: x.example_email, subject_guide: x.subject_guide, example_subject: x.example_subject,
+        model_emails: [...x.model_emails], signature: x.signature ?? "",
       },
     }));
     setDirty(true);
@@ -829,10 +840,10 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
     setSaving(true);
     setErr(null);
     try {
-      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, ab_enabled, variant_b } = b;
+      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, ab_enabled, variant_b } = b;
       onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, {
         method: "PATCH",
-        body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, ab_enabled, variant_b },
+        body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature: signature ?? "", ab_enabled, variant_b },
       }));
       setDirty(false);
       toast.success("Brief saved");
@@ -852,9 +863,28 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
     return () => { window.removeEventListener("beforeunload", before); window.removeEventListener("keydown", key); };
   }, [dirty, save]);
 
+  const linkField = (
+    id: string,
+    label: string,
+    ref: React.RefObject<HTMLTextAreaElement | null>,
+    value: string,
+    onChange: (v: string) => void,
+    opts?: { hint?: string; placeholder?: string; minHeight?: number },
+  ) => (
+    <div className="field">
+      <div className="row between" style={{ marginBottom: 4 }}>
+        <label htmlFor={id} style={{ margin: 0 }}>{label}</label>
+        <LinkInsertButton textareaRef={ref} value={value} onChange={onChange} />
+      </div>
+      <textarea ref={ref} id={id} value={value} onChange={(e) => onChange(e.target.value)}
+        placeholder={opts?.placeholder} style={opts?.minHeight ? { minHeight: opts.minHeight } : undefined} />
+      {opts?.hint && <div className="hint">{opts.hint}</div>}
+    </div>
+  );
+
   return (
     <div className="card">
-      <div className="card-head"><div><h3>Drafting brief</h3><div className="card-sub">What the AI follows when it writes each first email.</div></div></div>
+      <div className="card-head"><div><h3>Drafting brief</h3><div className="card-sub">What the AI follows when it writes each first email. Select any words and click <strong>Insert link</strong> (or Ctrl+K) to embed a hyperlink.</div></div></div>
       <div className="card-body">
         <ErrorBar error={err} onClose={() => setErr(null)} />
         <Field label="Campaign name" htmlFor="b-name"><input id="b-name" value={b.name} onChange={(e) => set({ name: e.target.value })} /></Field>
@@ -890,23 +920,36 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
             <Field label="Subject" htmlFor="b-subj" hint="An exact subject, or guidance for one. Blank lets the AI pick a short personal subject.">
               <input id="b-subj" value={active.subject_guide} onChange={(e) => setActive({ subject_guide: e.target.value })} placeholder='e.g. "quick one {first name}"' />
             </Field>
-            <Field label="1 · Personalisation" htmlFor="b-p" hint="The AI gets the most freedom here and uses the lead’s research from the sheet.">
-              <textarea id="b-p" value={active.personalisation} onChange={(e) => setActive({ personalisation: e.target.value })} placeholder="e.g. open with their latest launch or post; Salam for Gulf leads" />
-            </Field>
-            <Field label="2 · Who am I?" htmlFor="b-w"><textarea id="b-w" value={active.who_am_i} onChange={(e) => setActive({ who_am_i: e.target.value })} placeholder="Who you are + one specific result" /></Field>
-            <Field label="3 · Offer" htmlFor="b-o"><textarea id="b-o" value={active.offer} onChange={(e) => setActive({ offer: e.target.value })} placeholder="Observation + low-risk offer or guarantee" /></Field>
-            <Field label="4 · Call to action" htmlFor="b-c"><textarea id="b-c" value={active.cta} onChange={(e) => setActive({ cta: e.target.value })} placeholder="One specific, easy ask" /></Field>
+            {linkField("b-p", "1 · Personalisation", pRef, active.personalisation, (personalisation) => setActive({ personalisation }), {
+              hint: "The AI gets the most freedom here and uses the lead’s research from the sheet.",
+              placeholder: "e.g. open with their latest launch or post; Salam for Gulf leads",
+            })}
+            {linkField("b-w", "2 · Who am I?", wRef, active.who_am_i, (who_am_i) => setActive({ who_am_i }), {
+              placeholder: "Who you are + one specific result (select words to embed a link)",
+            })}
+            {linkField("b-o", "3 · Offer", oRef, active.offer, (offer) => setActive({ offer }), {
+              placeholder: "Observation + low-risk offer or guarantee",
+            })}
+            {linkField("b-c", "4 · Call to action", cRef, active.cta, (cta) => setActive({ cta }), {
+              placeholder: "One specific, easy ask",
+            })}
           </>
         ) : (
           <>
             <Field label="Example subject" htmlFor="b-es" hint="Subjects are written in this style, or kept as is if nothing in it is lead-specific.">
               <input id="b-es" value={active.example_subject} onChange={(e) => setActive({ example_subject: e.target.value })} placeholder="e.g. quick one Sarah" />
             </Field>
-            <Field label="Example email" htmlFor="b-ee" hint="The AI imitates its structure, tone and offer.">
-              <textarea id="b-ee" value={active.example_email} onChange={(e) => setActive({ example_email: e.target.value })} style={{ minHeight: 220 }} />
-            </Field>
+            {linkField("b-ee", "Example email", eeRef, active.example_email, (example_email) => setActive({ example_email }), {
+              hint: "The AI imitates its structure, tone and offer, and preserves any embedded [text](url) links verbatim.",
+              minHeight: 220,
+            })}
           </>
         )}
+        {linkField("b-sig", "Signature", sigRef, active.signature ?? "", (signature) => setActive({ signature }), {
+          hint: "Auto-attached verbatim to every email sent from this campaign (overrides mailbox signature). Select words to embed links. The AI skips adding its own sign-off so this exact structure is preserved.",
+          placeholder: "e.g.\nBest,\nMaaz Ahmad\n[GitHub](https://github.com/...) · [LinkedIn](https://linkedin.com/in/...)",
+          minHeight: 90,
+        })}
         <Field label="Model emails" hint="Optional: past emails that got good results.">
           <div className="stack" style={{ gap: 8 }}>
             {active.model_emails.map((m, i) => (

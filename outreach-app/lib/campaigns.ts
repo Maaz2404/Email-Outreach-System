@@ -32,6 +32,7 @@ export function parseVariantB(c: CampaignRow): DraftingBrief {
     subject_guide: c.subject_guide,
     example_subject: c.example_subject,
     model_emails: JSON.parse(c.model_emails || "[]"),
+    signature: c.signature ?? "",
   };
   if (!c.variant_b) return base;
   try {
@@ -46,6 +47,7 @@ export function parseVariantB(c: CampaignRow): DraftingBrief {
       subject_guide: typeof raw.subject_guide === "string" ? raw.subject_guide : base.subject_guide,
       example_subject: typeof raw.example_subject === "string" ? raw.example_subject : base.example_subject,
       model_emails: Array.isArray(raw.model_emails) ? raw.model_emails.map(String).filter((s) => s.trim()) : base.model_emails,
+      signature: typeof raw.signature === "string" ? raw.signature : base.signature,
     };
   } catch {
     return base;
@@ -64,7 +66,15 @@ export function briefOf(c: CampaignRow, variant: "A" | "B" = "A"): DraftingBrief
     subject_guide: c.subject_guide,
     example_subject: c.example_subject,
     model_emails: JSON.parse(c.model_emails || "[]"),
+    signature: c.signature ?? "",
   };
+}
+
+export function campaignSignature(campaignId: number, variant: "A" | "B" = "A"): string {
+  const c = get<CampaignRow>("SELECT * FROM campaigns WHERE id = ?", campaignId);
+  if (!c) return "";
+  const vSig = (briefOf(c, variant).signature ?? "").trim();
+  return vSig || (c.signature ?? "").trim();
 }
 
 export function listCampaigns() {
@@ -86,15 +96,15 @@ export function createCampaign(name: string, copyFrom?: number): number {
   // Copies the Drafting brief only: Mailboxes, period, status and emails stay with the original.
   const src = getCampaign(copyFrom);
   const newId = run(
-    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, ab_enabled, variant_b)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails, src.ab_enabled, src.variant_b,
+    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, ab_enabled, variant_b)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails, src.signature ?? "", src.ab_enabled, src.variant_b,
   ).lastInsertRowid;
   copyCampaignAttachments(copyFrom, newId);
   return newId;
 }
 
-const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject"] as const;
+const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject", "signature"] as const;
 
 export function updateCampaign(id: number, patch: Record<string, unknown>): void {
   const c = getCampaign(id);
@@ -129,6 +139,7 @@ export function updateCampaign(id: number, patch: Record<string, unknown>): void
         subject_guide: String(vb.subject_guide ?? ""),
         example_subject: String(vb.example_subject ?? ""),
         model_emails: Array.isArray(vb.model_emails) ? vb.model_emails.map(String).filter((s) => s.trim()) : [],
+        signature: String(vb.signature ?? ""),
       };
       run("UPDATE campaigns SET variant_b = ? WHERE id = ?", JSON.stringify(clean), id);
     }

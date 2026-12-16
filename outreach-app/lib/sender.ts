@@ -2,6 +2,7 @@
 import { all, get, run, nowIso, type EmailRow, type MailboxRow } from "./db.ts";
 import { appendToSent, buildRaw, classifySendError, sendRaw } from "./mail.ts";
 import { loadAttachmentsForEmail } from "./attachments.ts";
+import { campaignSignature } from "./campaigns.ts";
 import { isValidEmail, normalizeEmail } from "./leadIdentity.ts";
 import { nextRetryAt } from "./schedule.ts";
 import { addSuppression, isSuppressed } from "./suppression.ts";
@@ -41,10 +42,11 @@ export async function sendEmail(e: EmailRow): Promise<"sent" | "retry" | "failed
 
   const { inReplyTo, references } = threadOf(e);
   const attachments = loadAttachmentsForEmail(e.campaign_id, e.kind);
+  const signature = campaignSignature(e.campaign_id, e.variant) || mb.signature;
   let raw: Buffer;
   let messageId: string;
   try {
-    ({ raw, messageId } = await buildRaw(mb, { to: e.to_addr, subject: e.subject, text: e.body, inReplyTo, references, attachments }));
+    ({ raw, messageId } = await buildRaw(mb, { to: e.to_addr, subject: e.subject, text: e.body, inReplyTo, references, attachments, signature }));
     await sendRaw(mb, e.to_addr, raw);
   } catch (err) {
     const kind = classifySendError(err);
@@ -140,11 +142,13 @@ export async function sendTestEmail(
   const body = (opts?.body ?? e.body).trim();
   if (!body) throw new Error("Email body is empty");
   const attachments = loadAttachmentsForEmail(e.campaign_id, e.kind);
+  const signature = campaignSignature(e.campaign_id, e.variant) || mb.signature;
   const { raw } = await buildRaw(mb, {
     to,
     subject: `[TEST] ${subject}`,
     text: body,
     attachments,
+    signature,
   });
   await sendRaw(mb, to, raw);
   return { from: mb.email, to, attachments: attachments.length };

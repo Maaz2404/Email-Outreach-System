@@ -241,3 +241,36 @@ test("A/B testing brief variants, auto-business-hours schedule, thread context, 
   const detail = campaignDetail(cid);
   assert.equal(detail.abStats.length, 2);
 });
+
+test("Campaign brief embedded links & campaign signature propagate to prompts and sent emails", async () => {
+  const mbId = createMailbox({
+    email: "campsig@features.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1,
+    signature: "Fallback Mailbox Sig",
+  });
+  const cid = createCampaign("Sig Campaign");
+  setCampaignMailboxes(cid, [mbId]);
+  updateCampaign(cid, {
+    offer: "Check out [my portfolio](https://maaz.dev) for demos.",
+    signature: "Best,\nMaaz Ahmad\n[GitHub](https://github.com/Maaz2404)",
+  });
+
+  const c = getCampaign(cid);
+  const msgs = buildDraftMessages(briefOf(c), { Organization: "Mastra" }, "Maaz");
+  assert.ok(msgs[1].content.includes("Keep those exact [anchor text](https://...) links verbatim"));
+  assert.ok(msgs[1].content.includes("Do NOT include a closing sign-off"));
+  assert.ok(msgs[1].content.includes("[GitHub](https://github.com/Maaz2404)"));
+
+  const emailId = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status)
+     VALUES (?, ?, 'first', 'Tab', 'sig1', 'Mastra', 'Abhi', 'abhi@mastra.test', 'hi', 'See [my portfolio](https://maaz.dev).', 'draft')`,
+    cid, mbId,
+  ).lastInsertRowid;
+
+  const beforeCount = received.length;
+  await sendTestEmail(emailId, "check@myself.test");
+  assert.equal(received.length, beforeCount + 1);
+  const msg = received[received.length - 1];
+  assert.ok(String(msg.html).includes('<a href="https://maaz.dev">my portfolio</a>'));
+  assert.ok(String(msg.html).includes('<a href="https://github.com/Maaz2404">GitHub</a>'));
+  assert.equal(String(msg.text).includes("Fallback Mailbox Sig"), false, "campaign signature overrides mailbox signature");
+});

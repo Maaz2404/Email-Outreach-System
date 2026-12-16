@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   subject_guide TEXT NOT NULL DEFAULT '',     -- 4-step subject line (guidance or exact)
   example_subject TEXT NOT NULL DEFAULT '',   -- subject of the Example email
   model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
+  signature TEXT NOT NULL DEFAULT '',         -- auto-attached campaign signature (supports [label](url))
   ab_enabled INTEGER NOT NULL DEFAULT 0,      -- 1 = A/B test enabled (50/50 split)
   variant_b TEXT,                             -- JSON DraftingBrief for Variant B
   status TEXT NOT NULL DEFAULT 'setup',       -- setup | running | paused | archived
@@ -160,6 +161,7 @@ function migrate(d: DatabaseSync): void {
   add("emails", "variant", "TEXT NOT NULL DEFAULT 'A'");
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "signature", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "ab_enabled", "INTEGER NOT NULL DEFAULT 0");
   add("campaigns", "variant_b", "TEXT");
   add("campaign_mailboxes", "weight", "INTEGER NOT NULL DEFAULT 1");
@@ -214,6 +216,7 @@ export interface CampaignRow {
   personalisation: string; who_am_i: string; offer: string; cta: string;
   example_email: string; model_emails: string;
   subject_guide: string; example_subject: string;
+  signature: string;
   ab_enabled: number; variant_b: string | null;
   status: "setup" | "running" | "paused" | "archived";
   period_start: string | null; period_end: string | null; created_at: string;

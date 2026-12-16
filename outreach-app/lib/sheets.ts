@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import { JWT } from "google-auth-library";
 import {
-  COL, STANDARD_HEADER, TRACKING_COLUMNS, colLetter, mapHeader, rowsToLeads, tabRange,
+  COL, STANDARD_HEADER, TRACKING_COLUMNS, colLetter, mapHeader, mapWriteToSheet, rowsToLeads, tabRange,
   type HeaderMap, type Lead,
 } from "./sheetSchema.ts";
 import { isValidEmail, normalizeEmail } from "./leadIdentity.ts";
@@ -127,7 +127,8 @@ export type CellValue = string | boolean;
 export async function writeLeadFields(tab: string, key: string, rowHint: number | null, updates: Record<string, CellValue>): Promise<number> {
   let list = await readLeadList(tab);
   const { headerMap } = list;
-  for (const col of Object.keys(updates)) if (!headerMap.has(col)) throw new Error(`Column "${col}" not found on tab "${tab}".`);
+  const sheetUpdates = mapWriteToSheet(headerMap, updates);
+  for (const col of Object.keys(sheetUpdates)) if (!headerMap.has(col)) throw new Error(`Column "${col}" not found on tab "${tab}".`);
 
   let row: number | null = null;
   if (rowHint) {
@@ -145,15 +146,18 @@ export async function writeLeadFields(tab: string, key: string, rowHint: number 
 
   await call("POST", "/values:batchUpdate", {
     valueInputOption: "USER_ENTERED",
-    data: Object.entries(updates).map(([col, value]) => ({
+    data: Object.entries(sheetUpdates).map(([col, value]) => ({
       range: tabRange(tab, `${colLetter(headerMap.get(col)!)}${row}`),
       values: [[value]],
     })),
   });
 
-  // keep the cache coherent
+  // keep the cache coherent (both canonical and raw sheet fields)
   const cached = cache.get(tab)?.leads.find((l) => l.key === key);
-  if (cached) for (const [col, value] of Object.entries(updates)) cached.fields[col] = typeof value === "boolean" ? (value ? "TRUE" : "FALSE") : value;
+  if (cached) {
+    for (const [col, value] of Object.entries(updates)) cached.fields[col] = typeof value === "boolean" ? (value ? "TRUE" : "FALSE") : value;
+    for (const [col, value] of Object.entries(sheetUpdates)) cached.fields[col] = typeof value === "boolean" ? (value ? "TRUE" : "FALSE") : value;
+  }
   return row;
 }
 

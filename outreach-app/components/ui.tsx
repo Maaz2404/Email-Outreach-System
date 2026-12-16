@@ -114,7 +114,12 @@ export function Badge({ value, fallback = "Unclassified" }: { value: string | nu
 export function FitBadge({ fit }: { fit: string | undefined }) {
   const f = (fit ?? "").trim();
   if (!f) return <span className="muted small-text">—</span>;
-  const cls = { hot: "hot", warm: "warm", cold: "cold" }[f.toLowerCase()] ?? "muted";
+  const low = f.toLowerCase();
+  const cls =
+    low === "hot" || /top match|🔥/.test(low) ? "hot" :
+    low === "warm" || /strong fit|✅/.test(low) ? "warm" :
+    low === "cold" || /good fit|🟡/.test(low) ? "cold" :
+    "muted";
   return <span className={`fit ${cls}`}>{f}</span>;
 }
 

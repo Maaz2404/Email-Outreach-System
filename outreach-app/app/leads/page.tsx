@@ -128,7 +128,7 @@ export default function LeadsPage() {
       if (posted30 && (f["Posted last 30d"] ?? "").trim().toLowerCase() !== "yes") return false;
       if (since !== null) { const d = dateNum(f["Date added"]); if (d === null || d < since) return false; }
       if (!needle) return true;
-      return ["Organization", "Contact", "Email (person)", "Location", "Job title", "Company info", "Problems / signals"].some((c) => (f[c] ?? "").toLowerCase().includes(needle));
+      return ["Organization", "Contact", "Email (person)", "Location", "Job title", "Company info", "Problems / signals", "Relevance Badge", "Remote Policy", "Source"].some((c) => (f[c] ?? "").toLowerCase().includes(needle));
     });
     if (!sort) return rows;
     // blanks always sink to the bottom, whichever direction
@@ -255,6 +255,7 @@ export default function LeadsPage() {
 
   const refresh = () => pend.run("refresh", () => reload(`/api/leads?tab=${encodeURIComponent(tab)}&refresh=1`));
   const tracking = data?.tracking ?? [];
+  const isAiStartups = Boolean(data?.header.includes("Company Name") && data?.header.includes("Stage / Signal") && !data?.header.includes("Organization"));
   const allVisibleSelected = visible.length > 0 && visible.every((l) => selected.has(l.key));
   const openLead = data?.leads.find((l) => l.key === open) ?? null;
   const trackLead = track && data?.leads.find((l) => l.key === track.key);
@@ -345,9 +346,23 @@ export default function LeadsPage() {
                     <input type="checkbox" checked={allVisibleSelected} aria-label="Select all shown"
                       onChange={() => setSelected(allVisibleSelected ? new Set() : new Set(visible.map((l) => l.key)))} />
                   </th>
-                  {sortTh("org", "Lead")}{sortTh("email", "Email")}{sortTh("fit", "Fit", "Sort by Fit: Hot, Warm, Cold")}
-                  {sortTh("location", "Location")}{sortTh("added", "Added")}{sortTh("campaign", "Campaign")}
-                  {sortTh("progress", "Progress", "Sort by how far each lead got")}
+                  {isAiStartups ? (
+                    <>
+                      {sortTh("org", "Startup & founder")}
+                      {sortTh("fit", "Match", "Sort by match tier: Top Match, Strong Fit, Good Fit")}
+                      <th>Stage / signal</th>
+                      {sortTh("email", "Email")}
+                      {sortTh("location", "Remote & geo")}
+                      {sortTh("campaign", "Campaign")}
+                      {sortTh("progress", "Progress", "Sort by how far each lead got")}
+                    </>
+                  ) : (
+                    <>
+                      {sortTh("org", "Lead")}{sortTh("email", "Email")}{sortTh("fit", "Fit", "Sort by Fit: Hot, Warm, Cold")}
+                      {sortTh("location", "Location")}{sortTh("added", "Added")}{sortTh("campaign", "Campaign")}
+                      {sortTh("progress", "Progress", "Sort by how far each lead got")}
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -355,6 +370,11 @@ export default function LeadsPage() {
                   const f = l.fields;
                   const app = data.app[l.key];
                   const li = /linkedin\.com\/in\//i.test(f["LinkedIn (person)"] ?? "");
+                  const badge = (f["Relevance Badge"] ?? "").trim();
+                  const badgeParts = badge.split(/\s*[—–-]\s*/);
+                  const badgeTier = badgeParts[0] || "";
+                  const badgeDetail = badgeParts.slice(1).join(" — ");
+                  const srcUrl = (f["Source URL"] ?? "").trim();
                   return (
                     <tr key={l.key + l.row} tabIndex={0} className={`clickable ${selected.has(l.key) ? "selected" : ""}`}
                       onClick={() => setOpen(l.key)}
@@ -373,10 +393,38 @@ export default function LeadsPage() {
                           {li && <a className="icon-link" href={f["LinkedIn (person)"]} target="_blank" rel="noreferrer" aria-label={`${f.Contact} on LinkedIn`} title="LinkedIn profile" onClick={(e) => e.stopPropagation()}><Icon name="linkedin" size={14} /></a>}
                         </div>
                       </td>
-                      <td><div className="email-cell">{emailIcon(f["Email status"], f["Email (person)"])}<span className={`truncate ${hasEmail(f["Email (person)"]) ? "" : "muted"}`}>{hasEmail(f["Email (person)"]) ? f["Email (person)"] : f["Email (person)"] || "—"}</span></div></td>
-                      <td><FitBadge fit={f.Fit} /></td>
-                      <td className="small-text text-2"><div className="truncate" style={{ maxWidth: 150 }} title={f.Location}>{f.Location}</div></td>
-                      <td className="small-text muted nowrap num">{f["Date added"]}</td>
+                      {isAiStartups ? (
+                        <>
+                          <td style={{ maxWidth: 230 }}>
+                            <div className="row tight" style={{ flexWrap: "nowrap" }}>
+                              <FitBadge fit={badgeTier || f.Fit} />
+                            </div>
+                            {badgeDetail && <div className="cell-sub truncate" title={badge}>{badgeDetail}</div>}
+                          </td>
+                          <td style={{ maxWidth: 250 }}>
+                            <div className="small-text truncate" title={f["Stage / Signal"]}>{f["Stage / Signal"] || "—"}</div>
+                            <div className="cell-sub row tight">
+                              {f["Source"] && (
+                                /^https?:\/\//.test(srcUrl)
+                                  ? <a href={srcUrl} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} title={srcUrl}>{f["Source"]} ↗</a>
+                                  : <span>{f["Source"]}</span>
+                              )}
+                            </div>
+                          </td>
+                          <td><div className="email-cell">{emailIcon(f["Email status"], f["Email (person)"])}<span className={`truncate ${hasEmail(f["Email (person)"]) ? "" : "muted"}`}>{hasEmail(f["Email (person)"]) ? f["Email (person)"] : f["Email (person)"] || "—"}</span></div></td>
+                          <td className="small-text" style={{ maxWidth: 170 }}>
+                            <div className="truncate" title={f["Remote Policy"]}>{f["Remote Policy"] || "—"}</div>
+                            <div className="cell-sub truncate" title={f.Location}>{f.Location || "—"}</div>
+                          </td>
+                        </>
+                      ) : (
+                        <>
+                          <td><div className="email-cell">{emailIcon(f["Email status"], f["Email (person)"])}<span className={`truncate ${hasEmail(f["Email (person)"]) ? "" : "muted"}`}>{hasEmail(f["Email (person)"]) ? f["Email (person)"] : f["Email (person)"] || "—"}</span></div></td>
+                          <td><FitBadge fit={f.Fit} /></td>
+                          <td className="small-text text-2"><div className="truncate" style={{ maxWidth: 150 }} title={f.Location}>{f.Location}</div></td>
+                          <td className="small-text muted nowrap num">{f["Date added"]}</td>
+                        </>
+                      )}
                       <td className="small-text">{app ? <div className="stack" style={{ gap: 3 }}><span className="truncate" style={{ maxWidth: 130 }}>{app.campaign}</span><Badge value={app.status} /></div> : <span className="muted">—</span>}</td>
                       <td>{progress(l)}</td>
                     </tr>

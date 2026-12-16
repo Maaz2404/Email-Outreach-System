@@ -117,7 +117,8 @@ export function LinkInsertButton({
 
   return (
     <>
-      <Button type="button" size={size} variant="ghost" icon="external" title="Embed a link (Ctrl+K)" onClick={(e) => openPopover(e.currentTarget)}>
+      <Button type="button" size={size} variant="ghost" icon="external" title="Select words then click (or press Ctrl+K) to embed a link"
+        onMouseDown={(e) => e.preventDefault()} onClick={(e) => openPopover(e.currentTarget)}>
         Insert link
       </Button>
       {anchor && (

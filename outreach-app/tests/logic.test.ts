@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { leadKey, normalizeDomain, isValidEmail } from "../lib/leadIdentity.ts";
-import { rowsToLeads, colLetter, mapHeader, STANDARD_HEADER } from "../lib/sheetSchema.ts";
+import { rowsToLeads, colLetter, mapHeader, mapWriteToSheet, trackingColumnsFor, STANDARD_HEADER } from "../lib/sheetSchema.ts";
 import {
   assignEqually, randomTimes, dailyVolumeWarnings, nextRetryAt, pktDayStart, pktDateKey, pktMinutes, parseHm, nextWindow, mayAddSend,
 } from "../lib/schedule.ts";
@@ -36,6 +36,52 @@ test("standard header places tracking columns at S..X and Sources at Y", () => {
   assert.equal(colLetter(m.get("email_reply")!), "X");
   assert.equal(colLetter(m.get("Sources")!), "Y");
   assert.equal(colLetter(26), "AA");
+});
+
+test("AI Startups custom header normalizes to canonical lead fields and maps writes back", () => {
+  const header = [
+    "Date Added", "Company Name", "Domain", "Source", "Source URL", "Stage / Signal",
+    "Founder Name", "Founder Role", "Founder LinkedIn", "Work Email", "Email Verified",
+    "Location (Geo)", "Remote Policy", "Outreach Hook", "Status", "Relevance Badge",
+  ];
+  const { leads } = rowsToLeads([
+    header,
+    [
+      "2026-12-16", "Starloom AI", "starloomai.com", "HN", "https://news.ycombinator.com/item?id=1",
+      "Pre-seed", "Zainab Arif", "Founder", "https://linkedin.com/in/zainab", "hello@starloomai.com",
+      "TRUE", "San Francisco, USA", "Remote (Worldwide)", "Loved your HN launch", "Ready",
+      "🔥 Top Match — Founding AI Engineer",
+    ],
+    [
+      "2026-12-16", "Taskdesk", "taskdesk.dev", "HN", "https://news.ycombinator.com/item?id=2",
+      "Early-stage", "Janik S", "Founder", "", "hi@taskdesk.dev",
+      "pattern+MX", "Munich, Germany", "Remote", "Nice agent runner", "Replied",
+      "✅ Strong Fit — Applied AI Engineer",
+    ],
+  ]);
+  assert.equal(leads[0].key, "starloomai.com|zainab arif");
+  assert.equal(leads[0].fields.Organization, "Starloom AI");
+  assert.equal(leads[0].fields["Email (person)"], "hello@starloomai.com");
+  assert.equal(leads[0].fields["Email status"], "Verified");
+  assert.equal(leads[0].fields.Fit, "Hot");
+  assert.equal(leads[0].fields["Fit reason"], "🔥 Top Match — Founding AI Engineer");
+  assert.equal(leads[0].fields.Location, "San Francisco, USA");
+  assert.equal(leads[0].fields["Personal hook / common ground"], "Loved your HN launch");
+  assert.equal(leads[0].fields["Problems / signals"], "Pre-seed");
+  assert.equal(leads[0].fields.email_sent, "FALSE");
+
+  assert.equal(leads[1].fields["Email status"], "pattern+MX");
+  assert.equal(leads[1].fields.Fit, "Warm");
+  assert.equal(leads[1].fields.email_sent, "TRUE");
+  assert.equal(leads[1].fields.email_reply, "TRUE");
+
+  const hm = mapHeader(header);
+  assert.deepEqual(trackingColumnsFor(hm), ["email_sent", "followup_sent", "email_reply"]);
+  assert.deepEqual(mapWriteToSheet(hm, { "Email (person)": "new@starloomai.com" }), { "Work Email": "new@starloomai.com" });
+  assert.deepEqual(mapWriteToSheet(hm, { "LinkedIn (person)": "https://linkedin.com/in/x" }), { "Founder LinkedIn": "https://linkedin.com/in/x" });
+  assert.deepEqual(mapWriteToSheet(hm, { email_sent: true }), { Status: "Emailed" });
+  assert.deepEqual(mapWriteToSheet(hm, { followup_sent: true }), { Status: "Followed up" });
+  assert.deepEqual(mapWriteToSheet(hm, { email_reply: true }), { Status: "Replied" });
 });
 
 test("assignEqually splits evenly and fills the emptiest mailbox first", () => {

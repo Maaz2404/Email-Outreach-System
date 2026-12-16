@@ -13,6 +13,7 @@ export interface DraftingBrief {
   subject_guide: string;
   example_subject: string;
   model_emails: string[];
+  signature?: string;
 }
 
 export interface ChatMessage {
@@ -22,14 +23,14 @@ export interface ChatMessage {
 
 const STYLE_RULES = `You write cold outreach emails that read like one person writing to another, not B2B marketing.
 Rules:
-- Short and casual: 70-130 words, short paragraphs, plain text, no markdown, no links, no emojis, no bullet points.
+- Short and casual: 70-130 words, short paragraphs, plain text, no emojis, no bullet points. Do not use markdown or links unless the brief explicitly includes [text](url) links (if it does, preserve those exact [text](url) links verbatim).
 - No corporate phrases ("I hope this finds you well", "leverage", "synergy", "solutions", "reach out").
 - It must not feel like a pitch in the first lines. Open with a specific observation about them.
 - Leave in one small natural imperfection (e.g. a lowercase "i" or a missing apostrophe), like a real person typing fast.
 - Never invent facts about the lead. Only use facts from the lead data. If a fact is missing, write around it.
 - Never invent results, clients, numbers or case studies for the sender. Social proof may only restate what the brief says about the sender.
 - Subject: unless the instructions give a subject, 2-6 words, lowercase-ish, personal (often their first name), never salesy.
-- Sign off with just the sender's first name.
+- Sign off with just the sender's first name, unless a campaign signature is provided (in which case omit any sign-off so the exact signature can be appended automatically).
 Return ONLY a JSON object: {"subject": "...", "body": "..."}.`;
 
 function leadBlock(fields: Record<string, string>): string {
@@ -76,12 +77,20 @@ ${brief.example_subject.trim() ? `Subject: ${brief.example_subject.trim()}\n\n` 
       instructions += `
 Write a subject in the same style as the example's subject (same length and tone; keep it word for word if it has nothing lead-specific in it).`;
   }
+  const hasBriefLinks = /\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/.test(instructions);
+  const linkRule = hasBriefLinks
+    ? "\n\nEmbedded links: The brief contains Markdown links in the form [anchor text](https://...). Keep those exact [anchor text](https://...) links verbatim in the email body (do not remove, shorten, or rewrite the URLs)."
+    : "";
+  const sig = (brief.signature ?? "").trim();
+  const sigRule = sig
+    ? `\n\nSignature: Do NOT include a closing sign-off or your name at the end of the body — this exact signature will be automatically appended to every email:\n---\n${sig}\n---`
+    : "";
   const extra = instruction?.trim() ? `\n\nExtra instruction for this draft (follow carefully): ${instruction.trim()}` : "";
   return [
     { role: "system", content: STYLE_RULES },
     {
       role: "user",
-      content: `Sender first name: ${senderFirstName}\n\n${instructions}${modelEmailsBlock(brief.model_emails)}${extra}\n\nLead data:\n${leadBlock(fields)}`,
+      content: `Sender first name: ${senderFirstName}\n\n${instructions}${linkRule}${sigRule}${modelEmailsBlock(brief.model_emails)}${extra}\n\nLead data:\n${leadBlock(fields)}`,
     },
   ];
 }
