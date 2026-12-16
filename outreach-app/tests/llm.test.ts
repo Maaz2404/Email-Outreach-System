@@ -19,9 +19,11 @@ test("experiential models are forced to :free unless paid is allowed", () =>
     assert.deepEqual(providers()[0].models, ["gpt-6-luna", "gemini-4-neon:free"]);
   }));
 
-test("order is experiential, gemini, groq", () =>
+test("order is gemini (gemini-4-hydrogen first), experiential, groq", () =>
   withEnv({ GROQ_API_KEY: "g", GEMINI_API_KEY: "m", EXPERIENTIAL_LABS_API_KEY: "x" }, () => {
-    assert.deepEqual(providers().map((p) => p.name), ["experiential", "gemini", "groq"]);
+    const ps = providers();
+    assert.deepEqual(ps.map((p) => p.name), ["gemini", "experiential", "groq"]);
+    assert.equal(ps[0].models[0], "gemini-4-hydrogen");
   }));
 
 test("stripThinking removes inline reasoning", () => {
@@ -35,18 +37,18 @@ test("falls through 403 / 503 to the next model, and cools the failed ones down"
     globalThis.fetch = (async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
       calls.push(body.model);
-      if (body.model === "gpt-6-luna:free") return new Response("promo ended", { status: 403 });
       if (body.model === "busy-model") return new Response("busy", { status: 503 });
+      if (body.model === "good-model") return new Response("promo ended", { status: 403 });
       assert.equal(body.reasoning_effort, "low");
       assert.ok(body.max_tokens >= 4000, "reasoning models get a max_tokens floor");
       return Response.json({ choices: [{ message: { content: "<think>x</think>Hello" } }] });
     }) as typeof fetch;
     try {
       assert.equal(await chat([{ role: "user", content: "hi" }], { maxTokens: 50 }), "Hello");
-      assert.deepEqual(calls, ["gpt-6-luna:free", "busy-model", "good-model"]);
+      assert.deepEqual(calls, ["busy-model", "good-model", "gpt-6-luna:free"]);
       calls.length = 0;
       assert.equal(await chat([{ role: "user", content: "hi" }]), "Hello");
-      assert.deepEqual(calls, ["good-model"], "failed models are skipped while cooling down");
+      assert.deepEqual(calls, ["gpt-6-luna:free"], "failed models are skipped while cooling down");
     } finally {
       globalThis.fetch = realFetch;
     }

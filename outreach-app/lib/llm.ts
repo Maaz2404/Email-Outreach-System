@@ -23,6 +23,15 @@ const list = (v: string | undefined, fallback: string[]) =>
 export function providers(): Provider[] {
   const e = process.env;
   const out: Provider[] = [];
+  if (e.GEMINI_API_KEY)
+    out.push({
+      name: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: e.GEMINI_API_KEY,
+      models: list(e.GEMINI_MODELS, ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]),
+      reasoning: true,
+      body: ({ temperature }) => ({ reasoning_effort: "low", temperature }),
+    });
   if (e.EXPERIENTIAL_LABS_API_KEY) {
     const allowPaid = e.EXPERIENTIAL_LABS_ALLOW_PAID === "1";
     out.push({
@@ -36,15 +45,6 @@ export function providers(): Provider[] {
       body: () => ({ reasoning_effort: "low" }),
     });
   }
-  if (e.GEMINI_API_KEY)
-    out.push({
-      name: "gemini",
-      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-      apiKey: e.GEMINI_API_KEY,
-      models: list(e.GEMINI_MODELS, ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]),
-      reasoning: true,
-      body: ({ temperature }) => ({ reasoning_effort: "low", temperature }),
-    });
   if (e.GROQ_API_KEY)
     out.push({
       name: "groq",
