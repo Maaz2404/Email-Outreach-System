@@ -127,6 +127,39 @@ CREATE TABLE IF NOT EXISTS campaign_attachments (
   include_in_followups INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (campaign_id, attachment_id)
 );
+CREATE TABLE IF NOT EXISTS icp_presets (
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  industry TEXT NOT NULL DEFAULT '',
+  locations TEXT NOT NULL DEFAULT '',
+  headcount_min INTEGER NOT NULL DEFAULT 5,
+  headcount_max INTEGER NOT NULL DEFAULT 25,
+  est_revenue TEXT NOT NULL DEFAULT '',
+  titles TEXT NOT NULL DEFAULT '',
+  exclusions TEXT NOT NULL DEFAULT '',
+  offer TEXT NOT NULL DEFAULT '',
+  hot_signals TEXT NOT NULL DEFAULT '',
+  target_tab TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS finder_runs (
+  id INTEGER PRIMARY KEY,
+  preset_id INTEGER REFERENCES icp_presets(id) ON DELETE SET NULL,
+  preset_name TEXT NOT NULL,
+  target_tab TEXT NOT NULL,
+  batch_size INTEGER NOT NULL DEFAULT 15,
+  budget_mode TEXT NOT NULL DEFAULT 'free',
+  extra_notes TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  summary TEXT NOT NULL DEFAULT '',
+  hot_count INTEGER NOT NULL DEFAULT 0,
+  warm_count INTEGER NOT NULL DEFAULT 0,
+  spend_usd REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  completed_at TEXT
+);
 `;
 
 const g = globalThis as unknown as { __outreachDb?: DatabaseSync };
@@ -262,6 +295,19 @@ export interface ReplyRow {
 export interface AttachmentRow {
   id: number; name: string; filename: string; mime_type: string;
   size_bytes: number; storage_path: string; created_at: string;
+}
+export interface IcpPresetRow {
+  id: number; slug: string; name: string; industry: string; locations: string;
+  headcount_min: number; headcount_max: number; est_revenue: string;
+  titles: string; exclusions: string; offer: string; hot_signals: string;
+  target_tab: string; created_at: string;
+}
+export interface FinderRunRow {
+  id: number; preset_id: number | null; preset_name: string; target_tab: string;
+  batch_size: number; budget_mode: "free" | "subpenny"; extra_notes: string;
+  prompt: string; status: "queued" | "running" | "done" | "cancelled";
+  summary: string; hot_count: number; warm_count: number; spend_usd: number;
+  created_at: string; completed_at: string | null;
 }
 
 /** Statuses that mean "this Lead is already in a Campaign". */

@@ -7,7 +7,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="$(cd "$HERE/../.." && pwd)"
 [ -f "$HERE/.vm" ] || { echo "No .vm file: run provision.sh first."; exit 1; }
 . "$HERE/.vm"
-SSH=(ssh -i "$VM_KEY" -o StrictHostKeyChecking=accept-new "$VM_USER@$VM_HOST")
+SSH=(ssh -i "$VM_KEY" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=20 "$VM_USER@$VM_HOST")
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 

@@ -4,6 +4,7 @@ import { api, fmtDate, fmtRel, plural, useData, usePending } from "@/components/
 import { Avatar } from "@/components/avatar";
 import { Icon } from "@/components/icons";
 import { LinkInsertButton } from "@/components/LinkInsert";
+import { FALLBACK_TIMEZONES, fmtLocalTime } from "@/lib/timezone";
 import {
   Badge, Button, confirmDialog, EmptyState, ErrorBar, Field, FitBadge, PageHeader, Segmented, SkeletonCards, Spinner, Tabs, toast,
 } from "@/components/ui";
@@ -17,9 +18,9 @@ interface MailboxLineup {
   sentToday: number; followupsSentToday: number; pending: number; cut: number; entries: Entry[];
 }
 interface Followup {
-  id: number; parent_email_id: number; lead_org: string; lead_name: string; to_addr: string; subject: string; body: string;
+  id: number; parent_email_id: number; lead_org: string; lead_name: string; lead_location?: string; to_addr: string; subject: string; body: string;
   status: string; scheduled_at: string | null; sent_at: string | null; last_error: string | null; prepared: number;
-  mailbox_email: string | null; parent_sent_at: string | null; parent_subject: string | null; parent_body: string | null; deferrals: number;
+  mailbox_email: string | null; parent_sent_at: string | null; parent_subject: string | null; parent_body: string | null; resolved_tz?: string | null; deferrals: number;
 }
 interface Settings { prompt: string; windowStart: string; windowEnd: string }
 interface Data { settings: Settings; mailboxes: MailboxLineup[]; removed: Entry[]; review: Followup[] }
@@ -27,12 +28,13 @@ interface Data { settings: Settings; mailboxes: MailboxLineup[]; removed: Entry[
 type View = "lineup" | "review" | "scheduled" | "sent" | "removed" | "prompt";
 type Act = (key: string, fn: () => Promise<unknown>, done?: string) => Promise<boolean>;
 type Pend = ReturnType<typeof usePending>;
-type SendDay = "today" | "tomorrow" | "custom";
+type SendDay = "auto_tz" | "today" | "tomorrow" | "custom";
 interface Custom { date: string; from: string; to: string }
 /** what the confirm endpoint takes */
-type When = { day: SendDay } & Partial<Custom>;
+type When = { day: SendDay; fallbackTz?: string } & Partial<Custom>;
 const DAY_KEY = "followups.sendDay";
 const TIMES_KEY = "followups.customTimes";
+const TZ_KEY = "followups.fallbackTz";
 /** Pakistan-time calendar date, `days` from today */
 const pktDate = (days = 0) => new Date(Date.now() + 5 * 3_600_000 + days * 86_400_000).toISOString().slice(0, 10);
 const fmtPktDate = (d: string) => new Date(`${d}T12:00:00+05:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Karachi" });
@@ -45,17 +47,21 @@ export default function FollowupsPage() {
   const { data, error, reload } = useData<Data>("/api/followups", poll);
   const [view, setView] = useState<View>("lineup");
   const [edits, setEdits] = useState<Record<number, string>>({});
-  const [sendDay, setSendDayState] = useState<SendDay>("today");
+  const [sendDay, setSendDayState] = useState<SendDay>("auto_tz");
+  const [fallbackTz, setFallbackTzState] = useState<string>("Asia/Karachi");
   const [custom, setCustomState] = useState<Custom>({ date: pktDate(1), from: "", to: "" });
   useEffect(() => {
     try {
       const d = localStorage.getItem(DAY_KEY);
-      if (d === "tomorrow" || d === "custom") setSendDayState(d);
+      if (d === "auto_tz" || d === "today" || d === "tomorrow" || d === "custom") setSendDayState(d);
+      const tz = localStorage.getItem(TZ_KEY);
+      if (tz) setFallbackTzState(tz);
       const t = JSON.parse(localStorage.getItem(TIMES_KEY) ?? "null");
       if (t?.from && t?.to) setCustomState((c) => ({ ...c, from: t.from, to: t.to }));
     } catch { /* ignore */ }
   }, []);
   const setSendDay = (d: SendDay) => { setSendDayState(d); try { localStorage.setItem(DAY_KEY, d); } catch { /* ignore */ } };
+  const setFallbackTz = (tz: string) => { setFallbackTzState(tz); try { localStorage.setItem(TZ_KEY, tz); } catch { /* ignore */ } };
   const setCustom = (c: Custom) => { setCustomState(c); try { localStorage.setItem(TIMES_KEY, JSON.stringify({ from: c.from, to: c.to })); } catch { /* ignore */ } };
   const pend = usePending();
 
@@ -106,8 +112,8 @@ export default function FollowupsPage() {
     : hmToMin(cust.to) <= hmToMin(cust.from) ? "The end time must be after the start time"
     : cust.date === pktDate() && hmToMin(cust.to) <= pktNowMin() + 5 ? "That time has already passed today"
     : null;
-  const when: When = mode === "custom" ? { day: "custom", ...cust } : { day: mode };
-  const dayWord = mode === "custom" ? `${fmtPktDate(cust.date)}, ${cust.from}–${cust.to}` : mode === "tomorrow" ? "tomorrow" : "today";
+  const when: When = mode === "auto_tz" ? { day: "auto_tz", fallbackTz } : mode === "custom" ? { day: "custom", ...cust } : { day: mode };
+  const dayWord = mode === "auto_tz" ? "lead 9–5 business hours" : mode === "custom" ? `${fmtPktDate(cust.date)}, ${cust.from}–${cust.to}` : mode === "tomorrow" ? "tomorrow" : "today";
   const lineupCount = data?.mailboxes.reduce((n, m) => n + m.entries.length, 0) ?? 0;
 
   return (
@@ -143,6 +149,7 @@ export default function FollowupsPage() {
                   <span className="grow" />
                   <span className="muted small-text">Send</span>
                   <Segmented label="Send" value={mode} onChange={setSendDay} items={[
+                    { key: "auto_tz" as const, label: "Auto 9–5 (lead TZ)" },
                     ...(todayOpen ? [{ key: "today" as const, label: `Today, until ${w.windowEnd}` }] : []),
                     { key: "tomorrow" as const, label: `Tomorrow ${w.windowStart}–${w.windowEnd}` },
                     { key: "custom" as const, label: "Custom" },
@@ -150,6 +157,21 @@ export default function FollowupsPage() {
                   <Button variant="primary" icon="check" pending={pend.is("confirmAll")} disabled={!!customError || !toReview.some((f) => f.status === "draft" && (edits[f.id] ?? f.body).trim())} onClick={confirmAll}>
                     Confirm all{dirtyIds.length ? " (saves edits)" : ""}
                   </Button>
+                </div>
+              )}
+              {toReview.length > 0 && mode === "auto_tz" && (
+                <div className="card card-pad mb-3">
+                  <div className="row between" style={{ gap: 12 }}>
+                    <span className="small-text muted">
+                      Each follow-up goes out at a random time between <strong>9:00 AM and 5:00 PM</strong> in the lead’s own state/country time zone (today if open, otherwise tomorrow).
+                    </span>
+                    <label className="row tight small-text muted nowrap">
+                      <span>Fallback TZ:</span>
+                      <select value={fallbackTz} onChange={(e) => setFallbackTz(e.target.value)} style={{ padding: "3px 8px", fontSize: 12.5 }}>
+                        {FALLBACK_TIMEZONES.map((z) => <option key={z.value} value={z.value}>{z.label}</option>)}
+                      </select>
+                    </label>
+                  </div>
                 </div>
               )}
               {toReview.length > 0 && mode === "custom" && (
@@ -194,7 +216,15 @@ export default function FollowupsPage() {
                         <tr key={f.id}>
                           <td><div className="cell-strong">{f.lead_org}</div><div className="cell-sub">{f.lead_name} · {f.to_addr}</div></td>
                           <td className="small-text">{f.mailbox_email}</td>
-                          <td className="small-text nowrap">{fmtDate(f.scheduled_at)}{f.deferrals > 0 && <div className="muted">moved ×{f.deferrals}</div>}</td>
+                          <td className="small-text nowrap">
+                            {fmtDate(f.scheduled_at)}
+                            {f.scheduled_at && f.resolved_tz && (
+                              <div className="muted" style={{ fontSize: 11 }} title={`${f.lead_location || ""} (${f.resolved_tz})`}>
+                                {fmtLocalTime(f.scheduled_at, f.resolved_tz)}
+                              </div>
+                            )}
+                            {f.deferrals > 0 && <div className="muted">moved ×{f.deferrals}</div>}
+                          </td>
                           <td className="small-text text-2" style={{ whiteSpace: "pre-wrap", maxWidth: 520 }}>{f.body}</td>
                           <td>{f.status === "scheduled" ? <Button size="sm" icon="undo" pending={pend.is(`unconf:${f.id}`)} onClick={() => act(`unconf:${f.id}`, () => api(`/api/followups/${f.id}`, { body: { action: "unconfirm" } }), "Moved back to review")}>Back to review</Button> : <Badge value={f.status} />}</td>
                         </tr>

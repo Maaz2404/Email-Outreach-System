@@ -21,10 +21,11 @@ const { saveAttachment, attachToCampaign, loadAttachmentsForEmail, deleteAttachm
 const { createCampaign, updateCampaign, setCampaignMailboxes, briefOf, getCampaign, schedule, campaignDetail } = await import("../lib/campaigns.ts");
 const { sendTestEmail } = await import("../lib/sender.ts");
 const { listReplies } = await import("../lib/replies.ts");
-const { followupReview } = await import("../lib/followups.ts");
+const { followupReview, confirmFollowups } = await import("../lib/followups.ts");
 const { stats } = await import("../lib/stats.ts");
 const { buildDraftMessages } = await import("../lib/prompts.ts");
 const { savedLinks, setSavedLinks } = await import("../lib/settings.ts");
+const { listPresets, createPreset, updatePreset, deletePreset, createFinderRun, updateFinderRun, listFinderRuns } = await import("../lib/finder.ts");
 
 const received: ParsedMail[] = [];
 let server: SMTPServer;
@@ -228,11 +229,18 @@ test("A/B testing brief variants, auto-business-hours schedule, thread context, 
   assert.equal(rep.sent_emails.length, 1);
   assert.equal(rep.sent_emails[0].body, "body");
 
-  // Follow-up review includes parent_body & parent_subject
+  // Follow-up review includes parent_body & parent_subject & resolved_tz, and autoTz schedules inside lead 9-5
   const fus = followupReview();
   const fu = fus.find((f) => f.parent_email_id === e1)!;
   assert.equal(fu.parent_body, "body");
   assert.equal(fu.parent_subject, "hi");
+  assert.equal(fu.resolved_tz, "America/New_York");
+
+  assert.equal(confirmFollowups([fu.id], new Date(), { autoTz: true, fallbackTz: "Asia/Karachi" }), 1);
+  const fuRow = get<{ scheduled_at: string; status: string }>("SELECT scheduled_at, status FROM emails WHERE id = ?", fu.id)!;
+  assert.equal(fuRow.status, "scheduled");
+  const hFuNy = Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" }).format(new Date(fuRow.scheduled_at)));
+  assert.ok(hFuNy >= 9 && hFuNy < 17, `NY follow-up scheduled at local hour ${hFuNy}`);
 
   // A/B stats appear in both stats() and campaignDetail()
   const st = stats();
@@ -276,4 +284,40 @@ test("Campaign brief embedded links & campaign signature propagate to prompts an
   assert.ok(String(msg.html).includes('<a href="https://maaz.dev">my portfolio</a>'));
   assert.ok(String(msg.html).includes('<a href="https://github.com/Maaz2404">GitHub</a>'));
   assert.equal(String(msg.text).includes("Fallback Mailbox Sig"), false, "campaign signature overrides mailbox signature");
+});
+
+test("ICP presets seed Healthcare Clinics & Specialty F&B Wholesalers and queue T3 Code finder runs", () => {
+  const defaults = listPresets();
+  assert.equal(defaults.length, 2);
+  assert.equal(defaults[0].target_tab, "Healthcare Clinics");
+  assert.equal(defaults[1].target_tab, "Specialty F&B Wholesalers");
+  assert.equal(defaults[0].headcount_min, 5);
+  assert.equal(defaults[0].headcount_max, 25);
+
+  const custom = createPreset({
+    name: "GCC Boutique Agencies",
+    industry: "Performance marketing agencies",
+    locations: "Dubai, Riyadh",
+    headcount_min: 5,
+    headcount_max: 20,
+    est_revenue: "$500K-$2M",
+    target_tab: "Agencies",
+  });
+  assert.equal(custom.target_tab, "Agencies");
+  const updated = updatePreset(custom.id, { headcount_max: 15 });
+  assert.equal(updated.headcount_max, 15);
+
+  const r = createFinderRun({ presetId: defaults[0].id, batchSize: 12, budgetMode: "subpenny", extraNotes: "Dubai dental only" });
+  assert.equal(r.status, "queued");
+  assert.equal(r.target_tab, "Healthcare Clinics");
+  assert.ok(r.prompt.includes("Dubai dental only"));
+  assert.ok(r.prompt.includes("NEVER include catch-all"));
+
+  const done = updateFinderRun(r.id, { status: "done", hot_count: 6, warm_count: 4, spend_usd: 0.08, summary: "10 leads added" });
+  assert.equal(done.status, "done");
+  assert.equal(done.hot_count, 6);
+  assert.ok(done.completed_at);
+  assert.ok(listFinderRuns().some((x) => x.id === r.id));
+
+  deletePreset(custom.id);
 });

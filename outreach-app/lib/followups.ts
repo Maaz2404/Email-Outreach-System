@@ -10,6 +10,7 @@ import { isSuppressed } from "./suppression.ts";
 import { dayUsage } from "./dailyLimit.ts";
 import { DAY_MS, nextWindow, parseHm, pktDateKey, pktMinutes, randomTimes, tomorrowWindow } from "./schedule.ts";
 import { followupSettings, followupWindow, getSetting, setSetting } from "./settings.ts";
+import { businessWindows, DEFAULT_FALLBACK_TZ, randomTimesInWindows, resolveTimezone } from "./timezone.ts";
 
 /** A first email joins the Line-up 3 days after it was sent... */
 export const ELIGIBLE_AFTER_MS = 3 * DAY_MS;
@@ -223,10 +224,10 @@ export async function prepareFollowups(now: Date = new Date(), mailboxId?: numbe
         const root = rootOf(parent);
         out.push(
           run(
-            `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_row, lead_org, lead_name, to_addr, subject, body, status, prepared)
-             VALUES (?, ?, 'followup', ?, ?, ?, ?, ?, ?, ?, ?, '', 'generating', 1)`,
+            `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_row, lead_org, lead_name, lead_location, to_addr, subject, body, status, prepared)
+             VALUES (?, ?, 'followup', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'generating', 1)`,
             parent.campaign_id, parent.mailbox_id, parent.id, parent.lead_tab, parent.lead_key, parent.lead_row, parent.lead_org,
-            parent.lead_name, parent.to_addr, /^re:/i.test(root.subject) ? root.subject : `Re: ${root.subject}`,
+            parent.lead_name, parent.lead_location ?? "", parent.to_addr, /^re:/i.test(root.subject) ? root.subject : `Re: ${root.subject}`,
           ).lastInsertRowid,
         );
       }
@@ -283,15 +284,39 @@ export function regenerateFollowup(id: number): void {
 // ---- Confirming ----
 
 export type SendDay = "today" | "tomorrow";
-/** When confirmed Follow-ups go out: today's or tomorrow's sending window, or a custom interval. */
-export type SendWhen = SendDay | { date: string; from: string; to: string };
+/** When confirmed Follow-ups go out: today's or tomorrow's sending window, a custom interval, or auto 9-5 in each lead's timezone. */
+export type SendWhen = SendDay | { date: string; from: string; to: string } | { autoTz: true; fallbackTz?: string };
+
+/** Fill in lead_location from parent email or Google Sheet for follow-up drafts that don't have it yet. */
+export async function backfillFollowupLocations(ids: number[] | "all"): Promise<void> {
+  const drafts = all<EmailRow>("SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND lead_location = ''")
+    .filter((e) => ids === "all" || ids.includes(e.id));
+  if (drafts.length === 0) return;
+  const stillMissing: EmailRow[] = [];
+  for (const d of drafts) {
+    const pLoc = d.parent_email_id ? (get<{ lead_location: string }>("SELECT lead_location FROM emails WHERE id = ?", d.parent_email_id)?.lead_location ?? "").trim() : "";
+    if (pLoc) run("UPDATE emails SET lead_location = ? WHERE id = ?", pLoc, d.id);
+    else stillMissing.push(d);
+  }
+  if (stillMissing.length === 0 || !sheetsConfigured()) return;
+  for (const tab of new Set(stillMissing.map((m) => m.lead_tab))) {
+    try {
+      const list = await readLeadList(tab);
+      for (const m of stillMissing.filter((x) => x.lead_tab === tab)) {
+        const lead = findLead(list, m.lead_key);
+        const loc = (lead?.fields[COL.location] ?? "").trim();
+        if (loc) run("UPDATE emails SET lead_location = ? WHERE id = ?", loc, m.id);
+      }
+    } catch { /* sheet unavailable: fall back gracefully */ }
+  }
+}
 
 /**
  * The interval to spread confirmed Follow-ups over. "today" is the rest of today's sending window
  * (tomorrow's once it has ended); "tomorrow" is tomorrow's whole window; a custom interval is a
  * Pakistan-time date with from/to times, clipped to start no earlier than now.
  */
-export function sendInterval(when: SendWhen, now: Date = new Date()): { start: Date; end: Date } {
+export function sendInterval(when: Exclude<SendWhen, { autoTz: true }>, now: Date = new Date()): { start: Date; end: Date } {
   const { startMin, endMin } = followupWindow();
   if (when === "tomorrow") return tomorrowWindow(now, startMin, endMin);
   if (when === "today") return nextWindow(now, startMin, endMin);
@@ -310,7 +335,37 @@ export function sendInterval(when: SendWhen, now: Date = new Date()): { start: D
 export function confirmFollowups(ids: number[] | "all", now: Date = new Date(), when: SendWhen = "today"): number {
   const drafts = all<EmailRow>("SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND body != '' ORDER BY id")
     .filter((e) => ids === "all" || ids.includes(e.id));
-  const win = sendInterval(when, now);
+
+  if (typeof when === "object" && "autoTz" in when && when.autoTz) {
+    const fallbackTz = when.fallbackTz || DEFAULT_FALLBACK_TZ;
+    const horizon = new Date(now.getTime() + 48 * 3_600_000);
+    // Group by (mailbox_id, resolved_tz) so each lead gets 9:00-17:00 local time without collisions.
+    const groups = new Map<string, { tz: string; items: EmailRow[] }>();
+    for (const d of drafts) {
+      const loc = d.lead_location || (d.parent_email_id ? get<{ lead_location: string }>("SELECT lead_location FROM emails WHERE id = ?", d.parent_email_id)?.lead_location ?? "" : "");
+      const { tz } = resolveTimezone(loc, fallbackTz);
+      const key = `${d.mailbox_id}|${tz}`;
+      const g = groups.get(key) ?? { tz, items: [] };
+      g.items.push(d);
+      groups.set(key, g);
+    }
+    const planned: { id: number; at: Date }[] = [];
+    for (const { tz, items } of groups.values()) {
+      const wins = businessWindows(now, horizon, tz, 9, 17).filter((w) => w.end.getTime() - w.start.getTime() >= 5 * 60_000);
+      if (wins.length === 0) throw new Error(`No upcoming 9:00–17:00 business-hours window found for ${tz}`);
+      const win = wins[0];
+      const times = randomTimesInWindows(items.length, [win]);
+      items.forEach((d, i) => planned.push({ id: d.id, at: times[i] }));
+    }
+    tx(() => {
+      for (const p of planned) {
+        run("UPDATE emails SET status = 'scheduled', scheduled_at = ?, last_error = NULL WHERE id = ?", p.at.toISOString(), p.id);
+      }
+    });
+    return drafts.length;
+  }
+
+  const win = sendInterval(when as Exclude<SendWhen, { autoTz: true }>, now);
   // drafted follow-ups are cancelled once their first email is 8 days old: don't schedule past that
   const late = drafts.filter((d) => {
     if (!d.prepared || !d.parent_email_id) return false;
@@ -374,18 +429,22 @@ export type FollowupView = EmailRow & {
   parent_sent_at: string | null;
   parent_subject: string | null;
   parent_body: string | null;
+  resolved_tz: string | null;
 };
 
 /** Follow-ups waiting for review or sending, plus the last 7 days of sent/failed ones. */
 export function followupReview(now: Date = new Date()): FollowupView[] {
   const since = new Date(now.getTime() - 7 * DAY_MS).toISOString();
-  return all<FollowupView>(
-    `SELECT e.*, m.email AS mailbox_email, p.sent_at AS parent_sent_at, p.subject AS parent_subject, p.body AS parent_body
+  return all<Omit<FollowupView, "resolved_tz"> & { parent_location: string | null }>(
+    `SELECT e.*, m.email AS mailbox_email, p.sent_at AS parent_sent_at, p.subject AS parent_subject, p.body AS parent_body, p.lead_location AS parent_location
      FROM emails e LEFT JOIN mailboxes m ON m.id = e.mailbox_id LEFT JOIN emails p ON p.id = e.parent_email_id
      WHERE e.kind = 'followup'
        AND (e.status IN ('generating','draft','scheduled','sending') OR (e.status IN ('sent','bounced','failed') AND COALESCE(e.sent_at, e.created_at) >= ?))
      ORDER BY CASE e.status WHEN 'generating' THEN 0 WHEN 'draft' THEN 1 WHEN 'scheduled' THEN 2 WHEN 'sending' THEN 3 ELSE 4 END,
               COALESCE(e.scheduled_at, e.sent_at, e.created_at)`,
     since,
-  );
+  ).map(({ parent_location, ...row }) => {
+    const loc = row.lead_location || parent_location || "";
+    return { ...row, resolved_tz: loc ? resolveTimezone(loc).tz : null };
+  });
 }
