@@ -14,6 +14,7 @@ export interface DraftingBrief {
   example_subject: string;
   model_emails: string[];
   signature?: string;
+  constraints?: string;
 }
 
 export interface ChatMessage {
@@ -85,12 +86,16 @@ Write a subject in the same style as the example's subject (same length and tone
   const sigRule = sig
     ? `\n\nSignature: Do NOT include a closing sign-off or your name at the end of the body — this exact signature will be automatically appended to every email:\n---\n${sig}\n---`
     : "";
+  const cons = (brief.constraints ?? "").trim();
+  const consRule = cons
+    ? `\n\nHard constraints / Do NOT do (strictly obey every rule below — these override general style suggestions):\n${cons}`
+    : "";
   const extra = instruction?.trim() ? `\n\nExtra instruction for this draft (follow carefully): ${instruction.trim()}` : "";
   return [
     { role: "system", content: STYLE_RULES },
     {
       role: "user",
-      content: `Sender first name: ${senderFirstName}\n\n${instructions}${linkRule}${sigRule}${modelEmailsBlock(brief.model_emails)}${extra}\n\nLead data:\n${leadBlock(fields)}`,
+      content: `Sender first name: ${senderFirstName}\n\n${instructions}${linkRule}${sigRule}${consRule}${modelEmailsBlock(brief.model_emails)}${extra}\n\nLead data:\n${leadBlock(fields)}`,
     },
   ];
 }

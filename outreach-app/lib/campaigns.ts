@@ -33,6 +33,7 @@ export function parseVariantB(c: CampaignRow): DraftingBrief {
     example_subject: c.example_subject,
     model_emails: JSON.parse(c.model_emails || "[]"),
     signature: c.signature ?? "",
+    constraints: c.constraints ?? "",
   };
   if (!c.variant_b) return base;
   try {
@@ -48,6 +49,7 @@ export function parseVariantB(c: CampaignRow): DraftingBrief {
       example_subject: typeof raw.example_subject === "string" ? raw.example_subject : base.example_subject,
       model_emails: Array.isArray(raw.model_emails) ? raw.model_emails.map(String).filter((s) => s.trim()) : base.model_emails,
       signature: typeof raw.signature === "string" ? raw.signature : base.signature,
+      constraints: typeof raw.constraints === "string" ? raw.constraints : base.constraints,
     };
   } catch {
     return base;
@@ -67,6 +69,7 @@ export function briefOf(c: CampaignRow, variant: "A" | "B" = "A"): DraftingBrief
     example_subject: c.example_subject,
     model_emails: JSON.parse(c.model_emails || "[]"),
     signature: c.signature ?? "",
+    constraints: c.constraints ?? "",
   };
 }
 
@@ -96,15 +99,15 @@ export function createCampaign(name: string, copyFrom?: number): number {
   // Copies the Drafting brief only: Mailboxes, period, status and emails stay with the original.
   const src = getCampaign(copyFrom);
   const newId = run(
-    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, ab_enabled, variant_b)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails, src.signature ?? "", src.ab_enabled, src.variant_b,
+    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, constraints, ab_enabled, variant_b)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails, src.signature ?? "", src.constraints ?? "", src.ab_enabled, src.variant_b,
   ).lastInsertRowid;
   copyCampaignAttachments(copyFrom, newId);
   return newId;
 }
 
-const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject", "signature"] as const;
+const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject", "signature", "constraints"] as const;
 
 export function updateCampaign(id: number, patch: Record<string, unknown>): void {
   const c = getCampaign(id);
@@ -140,6 +143,7 @@ export function updateCampaign(id: number, patch: Record<string, unknown>): void
         example_subject: String(vb.example_subject ?? ""),
         model_emails: Array.isArray(vb.model_emails) ? vb.model_emails.map(String).filter((s) => s.trim()) : [],
         signature: String(vb.signature ?? ""),
+        constraints: String(vb.constraints ?? ""),
       };
       run("UPDATE campaigns SET variant_b = ? WHERE id = ?", JSON.stringify(clean), id);
     }

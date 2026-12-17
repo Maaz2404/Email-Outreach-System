@@ -279,3 +279,36 @@ test("Separate IMAP credentials: create, mask in list, preserve on edit, clear o
     /IMAP password/,
   );
 });
+
+test("Shared IMAP inbox attributes reply to the original sending mailbox and never duplicates it", async () => {
+  const gmailMbId = createMailbox({ email: "owner@gmail.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "imap.gmail.test", imap_port: 993 });
+  const customMbId = createMailbox({
+    email: "owner@maazahmad.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false,
+    imap_host: "imap.gmail.test", imap_port: 993, separate_imap: true, imap_username: "owner@gmail.test", imap_password: "pw",
+  });
+  const cid = createCampaign("SharedImapTest");
+  const sentId = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, sent_at, message_id)
+     VALUES (?, ?, 'first', 'AI Startups', 'shared.test|alex', 'SharedCo', 'Alex', 'alex@shared.test', 'hi alex', 'hello', 'sent', datetime('now'), '<orig-shared@gmail.test>')`,
+    cid, gmailMbId,
+  ).lastInsertRowid;
+
+  const parsed = await simpleParser(
+    "From: alex@shared.test\r\nTo: owner@gmail.test\r\nSubject: Re: hi alex\r\nMessage-ID: <reply-shared-1@shared.test>\r\nIn-Reply-To: <orig-shared@gmail.test>\r\n\r\nSounds great, let's chat!",
+  );
+  const own = new Set(["owner@gmail.test", "owner@maazahmad.test"]);
+  const customMb = getMailbox(customMbId)!;
+  const gmailMb = getMailbox(gmailMbId)!;
+
+  // Even if the custom-domain mailbox polls the shared IMAP inbox FIRST, the reply is attributed to gmailMbId
+  await processInbound(customMb, parsed, 101, own);
+  // And when gmailMb polls the same inbox SECOND, it does not create a duplicate
+  await processInbound(gmailMb, parsed, 101, own);
+
+  const rows = all<{ mailbox_id: number; email_id: number }>(
+    "SELECT mailbox_id, email_id FROM replies WHERE message_id = '<reply-shared-1@shared.test>'",
+  );
+  assert.equal(rows.length, 1, "must record exactly one reply, not two");
+  assert.equal(rows[0].mailbox_id, gmailMbId, "must attribute reply to the original sending mailbox");
+  assert.equal(rows[0].email_id, sentId);
+});

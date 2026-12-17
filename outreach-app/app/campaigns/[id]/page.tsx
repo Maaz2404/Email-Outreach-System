@@ -15,7 +15,7 @@ import {
 
 interface BriefFields {
   method: "four_step" | "example"; personalisation: string; who_am_i: string; offer: string; cta: string;
-  example_email: string; subject_guide: string; example_subject: string; model_emails: string[]; signature?: string;
+  example_email: string; subject_guide: string; example_subject: string; model_emails: string[]; signature?: string; constraints?: string;
 }
 interface Campaign extends BriefFields {
   id: number; name: string; ab_enabled: boolean; variant_b: BriefFields; status: string; period_start: string | null; period_end: string | null;
@@ -828,7 +828,7 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
       variant_b: {
         method: x.method, personalisation: x.personalisation, who_am_i: x.who_am_i, offer: x.offer, cta: x.cta,
         example_email: x.example_email, subject_guide: x.subject_guide, example_subject: x.example_subject,
-        model_emails: [...x.model_emails], signature: x.signature ?? "",
+        model_emails: [...x.model_emails], signature: x.signature ?? "", constraints: x.constraints ?? "",
       },
     }));
     setDirty(true);
@@ -840,10 +840,10 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
     setSaving(true);
     setErr(null);
     try {
-      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, ab_enabled, variant_b } = b;
+      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, constraints, ab_enabled, variant_b } = b;
       onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, {
         method: "PATCH",
-        body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature: signature ?? "", ab_enabled, variant_b },
+        body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature: signature ?? "", constraints: constraints ?? "", ab_enabled, variant_b },
       }));
       setDirty(false);
       toast.success("Brief saved");
@@ -950,6 +950,10 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
           placeholder: "e.g.\nBest,\nMaaz Ahmad\n[GitHub](https://github.com/...) · [LinkedIn](https://linkedin.com/in/...)",
           minHeight: 90,
         })}
+        <Field label="Constraints / Don’t do" htmlFor="b-cons" hint="Hard rules the AI must obey — overrides general style suggestions (e.g. banned phrases, formatting, length, or patterns to avoid).">
+          <textarea id="b-cons" value={active.constraints ?? ""} onChange={(e) => setActive({ constraints: e.target.value })} style={{ minHeight: 84 }}
+            placeholder={"e.g.\n- Never use em-dashes (—)\n- Don't open with \"Saw your post\"\n- Keep under 90 words\n- Never mention pricing or guarantees"} />
+        </Field>
         <Field label="Model emails" hint="Optional: past emails that got good results.">
           <div className="stack" style={{ gap: 8 }}>
             {active.model_emails.map((m, i) => (

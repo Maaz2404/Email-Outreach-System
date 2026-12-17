@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   example_subject TEXT NOT NULL DEFAULT '',   -- subject of the Example email
   model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
   signature TEXT NOT NULL DEFAULT '',         -- auto-attached campaign signature (supports [label](url))
+  constraints TEXT NOT NULL DEFAULT '',       -- hard constraints / don't-do rules for the LLM
   ab_enabled INTEGER NOT NULL DEFAULT 0,      -- 1 = A/B test enabled (50/50 split)
   variant_b TEXT,                             -- JSON DraftingBrief for Variant B
   status TEXT NOT NULL DEFAULT 'setup',       -- setup | running | paused | archived
@@ -162,12 +163,35 @@ function migrate(d: DatabaseSync): void {
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "signature", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "constraints", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "ab_enabled", "INTEGER NOT NULL DEFAULT 0");
   add("campaigns", "variant_b", "TEXT");
   add("campaign_mailboxes", "weight", "INTEGER NOT NULL DEFAULT 1");
   // ADR 0003: per-Campaign follow-up settings were replaced by the Follow-up module.
   for (const col of ["followup_brief", "followup_wait_days", "followup_max", "auto_followups"])
     if (cols("campaigns").has(col)) d.exec(`ALTER TABLE campaigns DROP COLUMN ${col}`);
+  // Deduplicate replies that share a message_id (when two mailboxes poll the same IMAP inbox),
+  // keeping the copy attributed to the mailbox that originally sent the email.
+  d.exec(`
+    DELETE FROM replies WHERE id NOT IN (
+      SELECT id FROM (
+        SELECT r.id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY r.message_id
+                 ORDER BY (CASE WHEN e.mailbox_id IS NOT NULL AND r.mailbox_id = e.mailbox_id THEN 0 ELSE 1 END),
+                          r.reviewed DESC,
+                          r.id ASC
+               ) AS rn
+        FROM replies r
+        LEFT JOIN emails e ON e.id = r.email_id
+      ) WHERE rn = 1
+    );
+    UPDATE replies
+    SET mailbox_id = (SELECT e.mailbox_id FROM emails e WHERE e.id = replies.email_id)
+    WHERE email_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM emails e WHERE e.id = replies.email_id AND e.mailbox_id IS NOT NULL AND e.mailbox_id != replies.mailbox_id)
+      AND NOT EXISTS (SELECT 1 FROM replies r2 WHERE r2.message_id = replies.message_id AND r2.mailbox_id = (SELECT e.mailbox_id FROM emails e WHERE e.id = replies.email_id));
+  `);
 }
 
 type Param = string | number | bigint | null | Uint8Array;
@@ -216,7 +240,7 @@ export interface CampaignRow {
   personalisation: string; who_am_i: string; offer: string; cta: string;
   example_email: string; model_emails: string;
   subject_guide: string; example_subject: string;
-  signature: string;
+  signature: string; constraints: string;
   ab_enabled: number; variant_b: string | null;
   status: "setup" | "running" | "paused" | "archived";
   period_start: string | null; period_end: string | null; created_at: string;

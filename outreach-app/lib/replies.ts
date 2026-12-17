@@ -77,13 +77,36 @@ async function sheetIndex(): Promise<Map<string, EmailedLead>> {
   }
 }
 
-function insertReply(mb: MailboxRow, kind: ReplyRow["kind"], v: InboundView, messageId: string, receivedAt: string, ref: LeadRef, category: string | null, source: string | null): number | null {
+function insertReply(mailboxId: number, kind: ReplyRow["kind"], v: InboundView, messageId: string, receivedAt: string, ref: LeadRef, category: string | null, source: string | null): number | null {
   const r = run(
     `INSERT OR IGNORE INTO replies (mailbox_id, email_id, lead_tab, lead_key, lead_row, lead_org, kind, from_addr, subject, body_text, message_id, received_at, category, category_source)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    mb.id, ref.emailId, ref.tab, ref.key, ref.row, ref.org, kind, v.from, v.subject.slice(0, 500), v.text.slice(0, 20_000), messageId, receivedAt, category, source,
+    mailboxId, ref.emailId, ref.tab, ref.key, ref.row, ref.org, kind, v.from, v.subject.slice(0, 500), v.text.slice(0, 20_000), messageId, receivedAt, category, source,
   );
   return r.changes ? r.lastInsertRowid : null;
+}
+
+/** Attribute an inbound reply to the mailbox that originally sent the email, not whichever mailbox polled a shared IMAP inbox. */
+function resolveTargetMailboxId(polledMb: MailboxRow, sent: EmailRow | undefined, p: ParsedMail): number {
+  if (sent?.mailbox_id) return sent.mailbox_id;
+  // For pre-app emails (no sent row in DB), match recipient/Delivered-To header against our mailboxes.
+  const toList = Array.isArray(p.to) ? p.to : p.to ? [p.to] : [];
+  const addrs = new Set<string>(
+    toList.flatMap((t) => t.value.map((a) => normalizeEmail(a.address ?? ""))).filter(Boolean),
+  );
+  const deliveredTo = p.headers.get("delivered-to");
+  if (typeof deliveredTo === "string") addrs.add(normalizeEmail(deliveredTo));
+  if (addrs.size > 0) {
+    for (const m of all<{ id: number; email: string }>("SELECT id, email FROM mailboxes")) {
+      if (addrs.has(normalizeEmail(m.email))) return m.id;
+    }
+  }
+  return polledMb.id;
+}
+
+function alreadyRecorded(mailboxId: number, messageId: string, hasRealMessageId: boolean): boolean {
+  if (hasRealMessageId) return Boolean(get("SELECT 1 FROM replies WHERE message_id = ? LIMIT 1", messageId));
+  return Boolean(get("SELECT 1 FROM replies WHERE mailbox_id = ? AND message_id = ? LIMIT 1", mailboxId, messageId));
 }
 
 async function classify(original: string, reply: string): Promise<ReplyCategory | null> {
@@ -117,6 +140,7 @@ export function applyEffects(r: Pick<ReplyRow, "lead_tab" | "lead_key" | "lead_r
 export async function processInbound(mb: MailboxRow, p: ParsedMail, uid: number, ownAddresses: Set<string>): Promise<void> {
   const v = view(p);
   if (!v.from || ownAddresses.has(v.from)) return;
+  const hasRealMessageId = Boolean(p.messageId);
   const messageId = p.messageId || `uid-${mb.id}-${uid}`;
   const receivedAt = (p.date ?? new Date()).toISOString();
 
@@ -130,9 +154,12 @@ export async function processInbound(mb: MailboxRow, p: ParsedMail, uid: number,
       const sent = latestSentTo(addr);
       const ref = sent ? fromEmail(sent) : index.get(addr) ? fromSheet(index.get(addr)!) : null;
       if (!ref) continue;
+      const targetMb = resolveTargetMailboxId(mb, sent, p);
+      const bounceMsgId = `${messageId}#${addr}`;
+      if (alreadyRecorded(targetMb, bounceMsgId, hasRealMessageId)) continue;
       if (sent) run("UPDATE emails SET status = 'bounced', last_error = 'bounced' WHERE id = ? AND status = 'sent'", sent.id);
       const bounceView = { ...v, from: addr };
-      if (insertReply(mb, "bounce", bounceView, `${messageId}#${addr}`, receivedAt, ref, "bounce", "header") !== null)
+      if (insertReply(targetMb, "bounce", bounceView, bounceMsgId, receivedAt, ref, "bounce", "header") !== null)
         applyEffects({ lead_tab: ref.tab, lead_key: ref.key, lead_row: ref.row, from_addr: addr, kind: "bounce" }, "bounce");
     }
     return;
@@ -146,10 +173,11 @@ export async function processInbound(mb: MailboxRow, p: ParsedMail, uid: number,
   }
 
   if (ref) {
-    if (get("SELECT 1 FROM replies WHERE mailbox_id = ? AND message_id = ?", mb.id, messageId)) return;
+    const targetMb = resolveTargetMailboxId(mb, sent, p);
+    if (alreadyRecorded(targetMb, messageId, hasRealMessageId)) return;
     const auto = isAutoReply(v);
     const category = auto ? "out_of_office" : await classify(ref.original, v.text);
-    const id = insertReply(mb, "reply", v, messageId, receivedAt, ref, category, category ? (auto ? "header" : "llm") : null);
+    const id = insertReply(targetMb, "reply", v, messageId, receivedAt, ref, category, category ? (auto ? "header" : "llm") : null);
     if (id !== null) applyEffects({ lead_tab: ref.tab, lead_key: ref.key, lead_row: ref.row, from_addr: v.from, kind: "reply" }, category);
     return;
   }
@@ -162,7 +190,11 @@ export async function processInbound(mb: MailboxRow, p: ParsedMail, uid: number,
   if (!flagRef) {
     for (const [addr, l] of await sheetIndex()) if (emailDomain(addr) === domain) { flagRef = fromSheet(l); break; }
   }
-  if (flagRef) insertReply(mb, "flagged", v, messageId, receivedAt, { ...flagRef, emailId: sameDomain?.id ?? null }, null, null);
+  if (flagRef) {
+    const targetMb = resolveTargetMailboxId(mb, sameDomain, p);
+    if (alreadyRecorded(targetMb, messageId, hasRealMessageId)) return;
+    insertReply(targetMb, "flagged", v, messageId, receivedAt, { ...flagRef, emailId: sameDomain?.id ?? null }, null, null);
+  }
 }
 
 export async function pollMailbox(mb: MailboxRow): Promise<number> {

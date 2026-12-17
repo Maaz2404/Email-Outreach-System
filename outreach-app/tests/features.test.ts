@@ -252,6 +252,7 @@ test("Campaign brief embedded links & campaign signature propagate to prompts an
   updateCampaign(cid, {
     offer: "Check out [my portfolio](https://maaz.dev) for demos.",
     signature: "Best,\nMaaz Ahmad\n[GitHub](https://github.com/Maaz2404)",
+    constraints: "Never use em-dashes. Keep under 80 words.",
   });
 
   const c = getCampaign(cid);
@@ -259,6 +260,8 @@ test("Campaign brief embedded links & campaign signature propagate to prompts an
   assert.ok(msgs[1].content.includes("Keep those exact [anchor text](https://...) links verbatim"));
   assert.ok(msgs[1].content.includes("Do NOT include a closing sign-off"));
   assert.ok(msgs[1].content.includes("[GitHub](https://github.com/Maaz2404)"));
+  assert.ok(msgs[1].content.includes("Hard constraints / Do NOT do"));
+  assert.ok(msgs[1].content.includes("Never use em-dashes. Keep under 80 words."));
 
   const emailId = run(
     `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status)
