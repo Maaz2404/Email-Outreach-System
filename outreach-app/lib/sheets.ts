@@ -161,6 +161,47 @@ export async function writeLeadFields(tab: string, key: string, rowHint: number 
   return row;
 }
 
+/**
+ * Write the same cell update(s) to multiple Leads on a tab in a single batchUpdate call.
+ * Re-reads the tab first so row numbers are guaranteed accurate.
+ */
+export async function writeBulkLeadFields(
+  tab: string,
+  keys: string[],
+  updates: Record<string, CellValue>,
+): Promise<{ updated: number; missing: string[] }> {
+  const uniq = [...new Set(keys.map(String).filter(Boolean))];
+  if (uniq.length === 0) return { updated: 0, missing: [] };
+  const list = await readLeadList(tab, { force: true });
+  const { headerMap } = list;
+  const sheetUpdates = mapWriteToSheet(headerMap, updates);
+  for (const col of Object.keys(sheetUpdates)) if (!headerMap.has(col)) throw new Error(`Column "${col}" not found on tab "${tab}".`);
+
+  const wanted = new Set(uniq);
+  const found = list.leads.filter((l) => wanted.has(l.key));
+  const missing = uniq.filter((k) => !found.some((l) => l.key === k));
+  if (found.length === 0) return { updated: 0, missing };
+
+  const data = found.flatMap((lead) =>
+    Object.entries(sheetUpdates).map(([col, value]) => ({
+      range: tabRange(tab, `${colLetter(headerMap.get(col)!)}${lead.row}`),
+      values: [[value]],
+    })),
+  );
+  await call("POST", "/values:batchUpdate", { valueInputOption: "USER_ENTERED", data });
+
+  const cachedList = cache.get(tab);
+  if (cachedList) {
+    const foundSet = new Set(found.map((l) => l.key));
+    for (const cached of cachedList.leads) {
+      if (!foundSet.has(cached.key)) continue;
+      for (const [col, value] of Object.entries(updates)) cached.fields[col] = typeof value === "boolean" ? (value ? "TRUE" : "FALSE") : value;
+      for (const [col, value] of Object.entries(sheetUpdates)) cached.fields[col] = typeof value === "boolean" ? (value ? "TRUE" : "FALSE") : value;
+    }
+  }
+  return { updated: found.length, missing };
+}
+
 // ---- deleting ----
 
 /**

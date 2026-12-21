@@ -80,6 +80,7 @@ export default function LeadsPage() {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [filterEl, setFilterEl] = useState<HTMLElement | null>(null);
   const [track, setTrack] = useState<{ el: HTMLElement; key: string } | null>(null);
+  const [bulkTrack, setBulkTrack] = useState<HTMLElement | { x: number; y: number } | null>(null);
   const [draftKeys, setDraftKeys] = useState<string[] | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const narrow = useMedia("(max-width: 720px)");
@@ -94,8 +95,12 @@ export default function LeadsPage() {
   useEffect(() => {
     if (tab) try { localStorage.setItem("leadTab", tab); } catch {}
     setSelected(new Set());
+    setBulkTrack(null);
     setOpen(null);
   }, [tab]);
+  useEffect(() => {
+    if (selected.size === 0) setBulkTrack(null);
+  }, [selected.size]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
@@ -207,6 +212,34 @@ export default function LeadsPage() {
       setData((d) => d && { ...d, leads: d.leads.map((l) => (l.key === lead.key ? { ...l, fields: { ...l.fields, [column]: prev } } : l)) });
       return false;
     }
+  }
+
+  async function writeBulkCell(keys: string[], column: string, value: boolean): Promise<boolean> {
+    if (!data || keys.length === 0) return false;
+    const keySet = new Set(keys);
+    const prevByKey = new Map(data.leads.filter((l) => keySet.has(l.key)).map((l) => [l.key, l.fields[column]]));
+    const shown = value ? "TRUE" : "FALSE";
+    const at = tab;
+    setData((d) => d && {
+      ...d,
+      leads: d.leads.map((l) => (keySet.has(l.key) ? { ...l, fields: { ...l.fields, [column]: shown } } : l)),
+    });
+    let ok = false;
+    await pend.run("bulkTrack", async () => {
+      try {
+        const r = await api<{ updated: number; missing: string[] }>("/api/leads", { method: "PATCH", body: { tab: at, keys, column, value } });
+        const label = TRACK_SHORT[column] ?? column;
+        toast.success(`${value ? "Checked" : "Unchecked"} “${label}” on ${plural(r.updated, "lead")}` + (r.missing.length ? ` · ${r.missing.length} not found` : ""));
+        ok = true;
+      } catch (e) {
+        toast.error(`Couldn't update ${TRACK_SHORT[column] ?? column}: ${(e as Error).message}`);
+        setData((d) => d && {
+          ...d,
+          leads: d.leads.map((l) => (prevByKey.has(l.key) ? { ...l, fields: { ...l.fields, [column]: prevByKey.get(l.key) ?? "" } } : l)),
+        });
+      }
+    });
+    return ok;
   }
 
   async function deleteKeys(keys: string[]) {
@@ -459,6 +492,10 @@ export default function LeadsPage() {
         <div className="bulkbar" role="toolbar" aria-label="Selected leads">
           <span className="count">{selected.size} selected</span>
           <Button variant="primary" size="sm" icon="sparkle" onClick={() => setDraftKeys([...selected])}>Draft into campaign</Button>
+          {tracking.length > 0 && (
+            <Button variant="secondary" size="sm" icon="check" pending={pend.is("bulkTrack")} aria-haspopup="dialog" aria-expanded={!!bulkTrack}
+              onClick={(e) => setBulkTrack(bulkTrack ? null : e.currentTarget)}>Progress</Button>
+          )}
           <Button variant="secondary" size="sm" icon="trash" pending={pend.is("delete")} onClick={() => deleteKeys([...selected])}>Delete</Button>
           <Button variant="ghost" size="sm" icon="x" aria-label="Clear selection" onClick={() => setSelected(new Set())} />
         </div>
@@ -468,6 +505,7 @@ export default function LeadsPage() {
         <Popover anchor={menu} onClose={() => setMenu(null)}>
           <MenuList onClose={() => setMenu(null)} items={[
             { label: `Draft ${selected.size} into a campaign…`, icon: "sparkle", onClick: () => setDraftKeys([...selected]) },
+            ...(tracking.length > 0 ? [{ label: `Update progress (${selected.size})…`, icon: "check" as const, onClick: () => setBulkTrack({ x: menu.x, y: menu.y }) }] : []),
             { label: "Open details", icon: "chevronRight", disabled: selected.size !== 1, onClick: () => setOpen([...selected][0]) },
             "sep",
             { label: `Delete ${selected.size} from the sheet…`, icon: "trash", danger: true, onClick: () => void deleteKeys([...selected]) },
@@ -508,6 +546,17 @@ export default function LeadsPage() {
         </Popover>
       )}
 
+      {bulkTrack && data && selected.size > 0 && (
+        <Popover anchor={bulkTrack} onClose={() => setBulkTrack(null)}>
+          <BulkTrackingEditor
+            leads={data.leads.filter((l) => selected.has(l.key))}
+            tracking={tracking}
+            busy={pend.is("bulkTrack")}
+            onChange={(c, v) => void writeBulkCell([...selected], c, v)}
+          />
+        </Popover>
+      )}
+
       {openLead && data && (
         <LeadDrawer lead={openLead} app={data.app[openLead.key]} tracking={tracking} onClose={() => setOpen(null)}
           onWrite={(c, v) => writeCell(openLead, c, v)}
@@ -535,6 +584,42 @@ function TrackingEditor({ lead, tracking, onChange }: { lead: Lead; tracking: st
       {li.length > 0 && <><div className="grp">LinkedIn</div>{li.map(box)}</>}
       {em.length > 0 && <><div className="grp">Email</div>{em.map(box)}</>}
       <div className="muted small-text mt-2">Saved straight to the sheet.</div>
+    </div>
+  );
+}
+
+function TriCheckbox({ checked, indeterminate, disabled, onChange }: { checked: boolean; indeterminate: boolean; disabled?: boolean; onChange: (next: boolean) => void }) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (ref.current) ref.current.indeterminate = indeterminate; }, [indeterminate]);
+  return <input ref={ref} type="checkbox" checked={checked} disabled={disabled} onChange={() => onChange(!checked)} />;
+}
+
+function BulkTrackingEditor({ leads, tracking, busy, onChange }: { leads: Lead[]; tracking: string[]; busy: boolean; onChange: (col: string, v: boolean) => void }) {
+  const li = tracking.filter((t) => LI_COLS.includes(t));
+  const em = tracking.filter((t) => !LI_COLS.includes(t));
+  const total = leads.length;
+  const box = (t: string) => {
+    const onCount = leads.filter((l) => isTrue(l.fields[t])).length;
+    const allOn = total > 0 && onCount === total;
+    const mixed = onCount > 0 && onCount < total;
+    return (
+      <label key={t} style={{ justifyContent: "space-between", opacity: busy ? 0.65 : 1 }}>
+        <span className="row tight" style={{ flexWrap: "nowrap" }}>
+          <TriCheckbox checked={allOn} indeterminate={mixed} disabled={busy} onChange={(next) => onChange(t, next)} />
+          <span>{TRACK_SHORT[t] ?? t}</span>
+        </span>
+        {onCount > 0 && <span className="muted small-text num">{onCount}/{total}</span>}
+      </label>
+    );
+  };
+  return (
+    <div className="track-pop" style={{ minWidth: 230 }}>
+      <div className="small-text" style={{ fontWeight: 600, marginBottom: 6 }}>
+        Update {plural(total, "lead")}
+      </div>
+      {li.length > 0 && <><div className="grp">LinkedIn</div>{li.map(box)}</>}
+      {em.length > 0 && <><div className="grp">Email</div>{em.map(box)}</>}
+      <div className="muted small-text mt-2">{busy ? "Saving to sheet…" : "Applies to all selected leads."}</div>
     </div>
   );
 }

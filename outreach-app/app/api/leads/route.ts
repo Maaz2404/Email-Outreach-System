@@ -1,5 +1,5 @@
 import { handle, body } from "@/lib/http.ts";
-import { deleteLeads, readLeadList, writeLeadFields } from "@/lib/sheets.ts";
+import { deleteLeads, readLeadList, writeBulkLeadFields, writeLeadFields } from "@/lib/sheets.ts";
 import { forgetLeads } from "@/lib/campaigns.ts";
 import { EDITABLE_COLUMNS, TRACKING_COLUMNS, COL, trackingColumnsFor } from "@/lib/sheetSchema.ts";
 import { all } from "@/lib/db.ts";
@@ -22,11 +22,20 @@ export const GET = handle(async (req: Request) => {
 });
 
 export const PATCH = handle(async (req: Request) => {
-  const b = await body<{ tab: string; key: string; row?: number; column: string; value: string | boolean }>(req);
+  const b = await body<{ tab: string; key?: string; keys?: string[]; row?: number; column: string; value: string | boolean }>(req);
   if (!EDITABLE_COLUMNS.has(b.column)) throw new Error(`"${b.column}" is read-only in the app`);
   let value: string | boolean = b.value;
   if (TRACKING_COLUMNS.includes(b.column)) value = value === true || value === "TRUE";
   else value = String(value ?? "").trim();
+
+  if (Array.isArray(b.keys)) {
+    if (!TRACKING_COLUMNS.includes(b.column)) throw new Error(`Bulk edit is only supported for progress checkboxes`);
+    if (b.keys.length === 0) throw new Error("Select at least one lead");
+    const r = await writeBulkLeadFields(b.tab, b.keys, { [b.column]: value });
+    return { ok: true, ...r };
+  }
+
+  if (!b.key) throw new Error("key is required");
   const text = String(value);
   if (b.column === COL.email && text && text !== "Not found" && !isValidEmail(text)) throw new Error("Not a valid email address");
   if (b.column === COL.linkedin && text && text !== "Not found" && !/linkedin\.com\/in\//i.test(text))
