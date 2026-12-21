@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS emails (
   last_error TEXT,
   prepared INTEGER NOT NULL DEFAULT 0,        -- 1 = Follow-up prepared by the Follow-up module
   deferrals INTEGER NOT NULL DEFAULT 0,       -- times pushed to the next day by the Daily limit
+  frozen_until TEXT,                          -- YYYY-MM-DD (PKT) until which this follow-up draft is frozen
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS emails_status ON emails(status, scheduled_at);
@@ -95,10 +96,11 @@ CREATE TABLE IF NOT EXISTS suppression (
   reason TEXT NOT NULL DEFAULT 'manual',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE TABLE IF NOT EXISTS followup_marks (     -- per first email: Line-up order and removal
+CREATE TABLE IF NOT EXISTS followup_marks (     -- per first email: Line-up order, removal and freeze
   email_id INTEGER PRIMARY KEY REFERENCES emails(id) ON DELETE CASCADE,
   rank REAL,                                  -- manual Line-up position; NULL = ordered by Fit
-  removed INTEGER NOT NULL DEFAULT 0          -- 1 = Removed from follow-up
+  removed INTEGER NOT NULL DEFAULT 0,         -- 1 = Removed from follow-up
+  frozen_until TEXT                           -- YYYY-MM-DD (PKT) until which this line-up entry is frozen
 );
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -193,6 +195,8 @@ function migrate(d: DatabaseSync): void {
   add("emails", "deferrals", "INTEGER NOT NULL DEFAULT 0");
   add("emails", "lead_location", "TEXT NOT NULL DEFAULT ''");
   add("emails", "variant", "TEXT NOT NULL DEFAULT 'A'");
+  add("emails", "frozen_until", "TEXT");
+  add("followup_marks", "frozen_until", "TEXT");
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "signature", "TEXT NOT NULL DEFAULT ''");
@@ -283,7 +287,7 @@ export interface EmailRow {
   parent_email_id: number | null; lead_tab: string; lead_key: string; lead_row: number | null;
   lead_org: string; lead_name: string; lead_location: string; variant: "A" | "B"; to_addr: string; subject: string; body: string;
   status: string; scheduled_at: string | null; sent_at: string | null; message_id: string | null;
-  attempts: number; last_error: string | null; prepared: number; deferrals: number; created_at: string;
+  attempts: number; last_error: string | null; prepared: number; deferrals: number; frozen_until: string | null; created_at: string;
 }
 export interface ReplyRow {
   id: number; mailbox_id: number; email_id: number | null; lead_tab: string | null; lead_key: string | null;

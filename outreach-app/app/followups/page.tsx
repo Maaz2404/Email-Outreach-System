@@ -10,22 +10,22 @@ import {
 } from "@/components/ui";
 
 interface Entry {
-  emailId: number; mailboxId: number; leadTab: string; leadOrg: string; leadName: string; toAddr: string;
-  subject: string; sentAt: string; ageDays: number; lastChance: boolean; fit: string; rank: number | null;
+  emailId: number; mailboxId: number; campaignId: number; campaignName: string; leadTab: string; leadOrg: string; leadName: string; toAddr: string;
+  subject: string; sentAt: string; ageDays: number; lastChance: boolean; fit: string; rank: number | null; frozenUntil: string | null;
 }
 interface MailboxLineup {
   mailboxId: number; email: string; status: string; dailyLimit: number; followupShare: number;
   sentToday: number; followupsSentToday: number; pending: number; cut: number; entries: Entry[];
 }
 interface Followup {
-  id: number; parent_email_id: number; lead_org: string; lead_name: string; lead_location?: string; to_addr: string; subject: string; body: string;
+  id: number; parent_email_id: number; campaign_id: number; campaign_name?: string | null; lead_org: string; lead_name: string; lead_location?: string; to_addr: string; subject: string; body: string;
   status: string; scheduled_at: string | null; sent_at: string | null; last_error: string | null; prepared: number;
-  mailbox_email: string | null; parent_sent_at: string | null; parent_subject: string | null; parent_body: string | null; resolved_tz?: string | null; deferrals: number;
+  mailbox_email: string | null; parent_sent_at: string | null; parent_subject: string | null; parent_body: string | null; resolved_tz?: string | null; deferrals: number; frozen_until?: string | null;
 }
 interface Settings { prompt: string; windowStart: string; windowEnd: string }
-interface Data { settings: Settings; mailboxes: MailboxLineup[]; removed: Entry[]; review: Followup[] }
+interface Data { settings: Settings; mailboxes: MailboxLineup[]; removed: Entry[]; frozenLineup?: Entry[]; review: Followup[] }
 
-type View = "lineup" | "review" | "scheduled" | "sent" | "removed" | "prompt";
+type View = "lineup" | "review" | "scheduled" | "sent" | "frozen" | "removed" | "prompt";
 type Act = (key: string, fn: () => Promise<unknown>, done?: string) => Promise<boolean>;
 type Pend = ReturnType<typeof usePending>;
 type SendDay = "auto_tz" | "today" | "tomorrow" | "custom";
@@ -50,6 +50,9 @@ export default function FollowupsPage() {
   const [sendDay, setSendDayState] = useState<SendDay>("auto_tz");
   const [fallbackTz, setFallbackTzState] = useState<string>("Asia/Karachi");
   const [custom, setCustomState] = useState<Custom>({ date: pktDate(1), from: "", to: "" });
+  const [selLineup, setSelLineup] = useState<Set<number>>(new Set());
+  const [selReview, setSelReview] = useState<Set<number>>(new Set());
+  const [freezeUntil, setFreezeUntil] = useState<string>(pktDate(7));
   useEffect(() => {
     try {
       const d = localStorage.getItem(DAY_KEY);
@@ -65,18 +68,40 @@ export default function FollowupsPage() {
   const setCustom = (c: Custom) => { setCustomState(c); try { localStorage.setItem(TIMES_KEY, JSON.stringify({ from: c.from, to: c.to })); } catch { /* ignore */ } };
   const pend = usePending();
 
+  const todayPkt = pktDate();
+  const isFrozen = (u: string | null | undefined) => !!u && u > todayPkt;
   const review = data?.review ?? [];
-  const toReview = review.filter((f) => f.status === "generating" || f.status === "draft");
+  const toReview = review.filter((f) => (f.status === "generating" || f.status === "draft") && !isFrozen(f.frozen_until));
+  const frozenReview = review.filter((f) => (f.status === "generating" || f.status === "draft") && isFrozen(f.frozen_until));
+  const frozenLineup = data?.frozenLineup ?? [];
+  const frozenCount = frozenLineup.length + frozenReview.length;
   const waiting = review.filter((f) => f.status === "scheduled" || f.status === "sending");
   const sent = review.filter((f) => ["sent", "bounced", "failed"].includes(f.status));
 
   useEffect(() => {
     setPoll(review.some((f) => f.status === "generating" || f.status === "sending") ? 4000 : false);
   }, [review]);
-  // forget local edits for follow-ups that are no longer drafts
+  // forget local edits and selections for follow-ups no longer present
   useEffect(() => {
     setEdits((e) => Object.fromEntries(Object.entries(e).filter(([id]) => toReview.some((f) => f.id === Number(id) && f.status === "draft"))));
+    const validLineup = new Set((data?.mailboxes ?? []).flatMap((m) => m.entries.map((e) => e.emailId)));
+    const validReview = new Set(toReview.map((f) => f.id));
+    setSelLineup((s) => new Set([...s].filter((id) => validLineup.has(id))));
+    setSelReview((s) => new Set([...s].filter((id) => validReview.has(id))));
   }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleLineup = (id: number) => setSelLineup((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const toggleReview = (id: number) => setSelReview((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  async function freezeSelected(target: "lineup" | "review") {
+    const ids = [...(target === "lineup" ? selLineup : selReview)];
+    if (!ids.length) return;
+    const ok = await act(`freeze:${target}`, () => api("/api/followups/freeze", { body: { action: "freeze", target, ids, until: freezeUntil } }),
+      `Froze ${plural(ids.length, "follow-up")} until ${fmtPktDate(freezeUntil)}`);
+    if (ok) {
+      if (target === "lineup") setSelLineup(new Set());
+      else setSelReview(new Set());
+    }
+  }
 
   const act: Act = useCallback(async (key, fn, done) => {
     let ok = false;
@@ -130,13 +155,33 @@ export default function FollowupsPage() {
             { key: "review", label: "To review", count: toReview.length },
             { key: "scheduled", label: "Scheduled", count: waiting.length },
             { key: "sent", label: "Sent · 7 days", count: sent.length },
+            { key: "frozen", label: "Frozen", count: frozenCount },
             { key: "removed", label: "Removed", count: data.removed.length },
             { key: "prompt", label: "Prompt & window" },
           ]} />
 
           {view === "lineup" && (
             <div className="stack">
-              {data.mailboxes.map((m) => <LineupTable key={m.mailboxId} m={m} act={act} pend={pend} />)}
+              {selLineup.size > 0 && (
+                <div className="card card-pad">
+                  <div className="row between" style={{ gap: 12 }}>
+                    <div className="row tight">
+                      <strong>{plural(selLineup.size, "lead")} selected</strong>
+                      <Button size="sm" variant="ghost" onClick={() => setSelLineup(new Set())}>Clear</Button>
+                    </div>
+                    <div className="row tight">
+                      <label className="row tight small-text muted nowrap">
+                        <span>Reappear on</span>
+                        <input type="date" min={pktDate(1)} value={freezeUntil} onChange={(e) => setFreezeUntil(e.target.value)} style={{ padding: "4px 8px", fontSize: 12.5 }} />
+                      </label>
+                      <Button size="sm" variant="primary" icon="clock" pending={pend.is("freeze:lineup")} disabled={!freezeUntil || freezeUntil <= todayPkt} onClick={() => void freezeSelected("lineup")}>
+                        Freeze selected ({selLineup.size})
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {data.mailboxes.map((m) => <LineupTable key={m.mailboxId} m={m} act={act} pend={pend} selected={selLineup} onToggle={toggleLineup} onToggleMany={(ids, checked) => setSelLineup((s) => { const n = new Set(s); ids.forEach((id) => checked ? n.add(id) : n.delete(id)); return n; })} />)}
               {data.mailboxes.length === 0 && <div className="card"><EmptyState icon="mail" title="No mailboxes" /></div>}
             </div>
           )}
@@ -145,7 +190,11 @@ export default function FollowupsPage() {
             <>
               {toReview.length > 0 && (
                 <div className="toolbar">
-                  <span className="text-2">{plural(toReview.length, "follow-up")} to review{dirtyIds.length ? ` · ${dirtyIds.length} edited` : ""}</span>
+                  <label className="row tight small-text" style={{ cursor: "pointer" }}>
+                    <input type="checkbox" checked={toReview.length > 0 && toReview.every((f) => selReview.has(f.id))}
+                      onChange={(e) => setSelReview(e.target.checked ? new Set(toReview.map((f) => f.id)) : new Set())} />
+                    <span className="text-2">{plural(toReview.length, "follow-up")} to review{dirtyIds.length ? ` · ${dirtyIds.length} edited` : ""}</span>
+                  </label>
                   <span className="grow" />
                   <span className="muted small-text">Send</span>
                   <Segmented label="Send" value={mode} onChange={setSendDay} items={[
@@ -157,6 +206,25 @@ export default function FollowupsPage() {
                   <Button variant="primary" icon="check" pending={pend.is("confirmAll")} disabled={!!customError || !toReview.some((f) => f.status === "draft" && (edits[f.id] ?? f.body).trim())} onClick={confirmAll}>
                     Confirm all{dirtyIds.length ? " (saves edits)" : ""}
                   </Button>
+                </div>
+              )}
+              {selReview.size > 0 && (
+                <div className="card card-pad mb-3">
+                  <div className="row between" style={{ gap: 12 }}>
+                    <div className="row tight">
+                      <strong>{plural(selReview.size, "draft")} selected</strong>
+                      <Button size="sm" variant="ghost" onClick={() => setSelReview(new Set())}>Clear</Button>
+                    </div>
+                    <div className="row tight">
+                      <label className="row tight small-text muted nowrap">
+                        <span>Reappear on</span>
+                        <input type="date" min={pktDate(1)} value={freezeUntil} onChange={(e) => setFreezeUntil(e.target.value)} style={{ padding: "4px 8px", fontSize: 12.5 }} />
+                      </label>
+                      <Button size="sm" variant="primary" icon="clock" pending={pend.is("freeze:review")} disabled={!freezeUntil || freezeUntil <= todayPkt} onClick={() => void freezeSelected("review")}>
+                        Freeze selected ({selReview.size})
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               )}
               {toReview.length > 0 && mode === "auto_tz" && (
@@ -198,6 +266,7 @@ export default function FollowupsPage() {
               )}
               {toReview.map((f) => (
                 <FollowupCard key={f.id} f={f} act={act} pend={pend} when={when} blocked={!!customError} dayWord={dayWord} body={edits[f.id] ?? f.body}
+                  checked={selReview.has(f.id)} onToggle={() => toggleReview(f.id)}
                   onBody={(b) => setEdits((e) => ({ ...e, [f.id]: b }))} onSaved={() => setEdits(({ [f.id]: _, ...e }) => e)} />
               ))}
               {toReview.length === 0 && <div className="card"><EmptyState icon="check" title="Nothing to review">Drafted follow-ups appear here each morning, or when you press Prepare now.</EmptyState></div>}
@@ -257,6 +326,49 @@ export default function FollowupsPage() {
             )
           )}
 
+          {view === "frozen" && (
+            frozenCount === 0 ? <div className="card"><EmptyState icon="clock" title="Nothing frozen">Select follow-ups in Line-up or To review and freeze them until a future date.</EmptyState></div> : (
+              <div className="stack">
+                <p className="muted small-text">Frozen follow-ups stay paused (and won’t expire or use today’s follow-up quota) until their reappear date, when they automatically return to Line-up or To review.</p>
+                <div className="card table-card"><div className="table-scroll free">
+                  <table>
+                    <thead><tr><th>Lead</th><th>Campaign</th><th>Type</th><th>Reappears on</th><th /></tr></thead>
+                    <tbody>
+                      {frozenReview.map((f) => (
+                        <tr key={`rev:${f.id}`}>
+                          <td><div className="cell-strong">{f.lead_org}</div><div className="cell-sub">{f.lead_name} · {f.to_addr} · {f.mailbox_email}</div></td>
+                          <td className="small-text">{f.campaign_name || "—"}</td>
+                          <td><span className="pill">To review</span></td>
+                          <td className="small-text nowrap">{f.frozen_until ? fmtPktDate(f.frozen_until) : "—"}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <Button size="sm" icon="undo" pending={pend.is(`unfreeze:r:${f.id}`)}
+                              onClick={() => act(`unfreeze:r:${f.id}`, () => api("/api/followups/freeze", { body: { action: "unfreeze", target: "review", ids: [f.id] } }), "Unfrozen · back in To review")}>
+                              Unfreeze now
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                      {frozenLineup.map((e) => (
+                        <tr key={`lu:${e.emailId}`}>
+                          <td><div className="cell-strong">{e.leadOrg}</div><div className="cell-sub">{e.leadName} · {e.toAddr} · {e.leadTab}</div></td>
+                          <td className="small-text">{e.campaignName || "—"}</td>
+                          <td><span className="pill">Line-up</span></td>
+                          <td className="small-text nowrap">{e.frozenUntil ? fmtPktDate(e.frozenUntil) : "—"}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <Button size="sm" icon="undo" pending={pend.is(`unfreeze:l:${e.emailId}`)}
+                              onClick={() => act(`unfreeze:l:${e.emailId}`, () => api("/api/followups/freeze", { body: { action: "unfreeze", target: "lineup", ids: [e.emailId] } }), "Unfrozen · back in Line-up")}>
+                              Unfreeze now
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div></div>
+              </div>
+            )
+          )}
+
           {view === "removed" && (
             data.removed.length === 0 ? <div className="card"><EmptyState icon="x" title="Nothing removed">Leads you remove from the line-up in the last 8 days show up here.</EmptyState></div> : (
               <div className="card table-card"><div className="table-scroll free">
@@ -284,11 +396,12 @@ export default function FollowupsPage() {
   );
 }
 
-function LineupTable({ m, act, pend }: { m: MailboxLineup; act: Act; pend: Pend }) {
+function LineupTable({ m, act, pend, selected, onToggle, onToggleMany }: { m: MailboxLineup; act: Act; pend: Pend; selected: Set<number>; onToggle: (id: number) => void; onToggleMany: (ids: number[], checked: boolean) => void }) {
   const busy = pend.any;
   const move = (e: Entry, action: "up" | "down" | "remove") => act(`move:${e.emailId}`, () => api(`/api/followups/lineup/${e.emailId}`, { body: { action } }), action === "remove" ? "Removed from follow-ups" : undefined);
   const manual = m.entries.some((e) => e.rank !== null);
   const drafts = Math.min(m.cut, m.entries.length);
+  const allSelected = m.entries.length > 0 && m.entries.every((e) => selected.has(e.emailId));
   return (
     <div className="card">
       <div className="card-head">
@@ -312,14 +425,18 @@ function LineupTable({ m, act, pend }: { m: MailboxLineup; act: Act; pend: Pend 
       ) : (
         <div className="table-scroll free">
           <table>
-            <thead><tr><th className="num">#</th><th>Lead</th><th>Fit</th><th>Subject</th><th>First email</th><th aria-label="Actions" /></tr></thead>
+            <thead><tr>
+              <th style={{ width: 28 }}><input type="checkbox" aria-label={`Select all in ${m.email}`} checked={allSelected} onChange={(e) => onToggleMany(m.entries.map((x) => x.emailId), e.target.checked)} /></th>
+              <th className="num">#</th><th>Lead</th><th>Fit</th><th>Subject</th><th>First email</th><th aria-label="Actions" />
+            </tr></thead>
             <tbody>
               {m.entries.map((e, i) => (
                 <Fragment key={e.emailId}>
-                  {i === m.cut && m.cut > 0 && <tr className="cut-label"><td colSpan={6}>Above this line: drafted at the next preparation · below: wait for a later day</td></tr>}
+                  {i === m.cut && m.cut > 0 && <tr className="cut-label"><td colSpan={7}>Above this line: drafted at the next preparation · below: wait for a later day</td></tr>}
                   <tr>
+                    <td><input type="checkbox" aria-label={`Select ${e.leadOrg || e.toAddr}`} checked={selected.has(e.emailId)} onChange={() => onToggle(e.emailId)} /></td>
                     <td className="num muted small-text">{i + 1}</td>
-                    <td><div className="cell-strong">{e.leadOrg}</div><div className="cell-sub">{e.leadName} · {e.toAddr} · {e.leadTab}</div></td>
+                    <td><div className="cell-strong">{e.leadOrg}</div><div className="cell-sub">{e.leadName} · {e.toAddr} · {e.campaignName || e.leadTab}</div></td>
                     <td><FitBadge fit={e.fit} /></td>
                     <td className="small-text text-2"><div className="truncate" style={{ maxWidth: 280 }}>{e.subject}</div></td>
                     <td className="small-text nowrap">{e.ageDays}d ago{e.lastChance && <> <span className="pill warn"><span className="dot" />Last chance</span></>}</td>
@@ -344,16 +461,17 @@ function LineupTable({ m, act, pend }: { m: MailboxLineup; act: Act; pend: Pend 
   );
 }
 
-function FollowupCard({ f, act, pend, when, blocked, dayWord, body, onBody, onSaved }: { f: Followup; act: Act; pend: Pend; when: When; blocked: boolean; dayWord: string; body: string; onBody: (b: string) => void; onSaved: () => void }) {
+function FollowupCard({ f, act, pend, when, blocked, dayWord, body, checked, onToggle, onBody, onSaved }: { f: Followup; act: Act; pend: Pend; when: When; blocked: boolean; dayWord: string; body: string; checked: boolean; onToggle: () => void; onBody: (b: string) => void; onSaved: () => void }) {
   const dirty = body !== f.body;
   const busy = ["save", "regen", "confirm", "discard", "remove"].some((k) => pend.is(`${k}:${f.id}`));
   const taRef = useRef<HTMLTextAreaElement>(null);
   const head = (
     <div className="row tight" style={{ minWidth: 0, flexWrap: "nowrap" }}>
+      <input type="checkbox" aria-label={`Select ${f.lead_org || f.to_addr}`} checked={checked} onChange={onToggle} />
       <Avatar name={f.lead_org || f.to_addr} size={30} />
       <div style={{ minWidth: 0 }}>
         <div className="row tight"><strong className="truncate">{f.lead_org}</strong><span className="muted small-text truncate">· {f.lead_name} · {f.to_addr}</span></div>
-        <div className="meta truncate">Re: {f.subject} · first email {fmtRel(f.parent_sent_at)} · from {f.mailbox_email}</div>
+        <div className="meta truncate">Re: {f.subject} · first email {fmtRel(f.parent_sent_at)} · from {f.mailbox_email}{f.campaign_name ? ` · ${f.campaign_name}` : ""}</div>
       </div>
     </div>
   );

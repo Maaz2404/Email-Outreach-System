@@ -58,6 +58,8 @@ export function orderLineup<T extends Orderable>(items: T[]): T[] {
 
 export interface LineupEntry extends Orderable {
   mailboxId: number;
+  campaignId: number;
+  campaignName: string;
   leadTab: string;
   leadOrg: string;
   leadName: string;
@@ -65,6 +67,7 @@ export interface LineupEntry extends Orderable {
   subject: string;
   ageDays: number;
   lastChance: boolean;
+  frozenUntil: string | null;
 }
 
 export interface MailboxLineup {
@@ -82,22 +85,55 @@ export interface MailboxLineup {
   entries: LineupEntry[];
 }
 
-type Candidate = EmailRow & { rank: number | null };
+type Candidate = EmailRow & { rank: number | null; mark_frozen_until: string | null; campaign_name: string | null };
 
-function candidates(now: Date, removed: boolean): Candidate[] {
+export function frozenStartMs(untilDate: string): number {
+  return Date.parse(`${untilDate}T00:00:00+05:00`);
+}
+
+export function isFrozenDate(untilDate: string | null | undefined, now: Date = new Date()): boolean {
+  return !!untilDate && pktDateKey(now) < untilDate;
+}
+
+function validateFreezeUntil(untilDate: string, now: Date): string {
+  const s = (untilDate ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new Error("Pick a valid date (YYYY-MM-DD)");
+  const ts = frozenStartMs(s);
+  if (Number.isNaN(ts)) throw new Error("Invalid freeze date");
+  if (s <= pktDateKey(now)) throw new Error("Freeze date must be after today");
+  if (ts > now.getTime() + 180 * DAY_MS) throw new Error("Pick a freeze date within the next 6 months");
+  return s;
+}
+
+function candidates(now: Date, mode: "active" | "removed" | "frozen"): Candidate[] {
+  const todayPkt = pktDateKey(now);
   const newest = new Date(now.getTime() - ELIGIBLE_AFTER_MS).toISOString();
-  const oldest = new Date(now.getTime() - (removed ? EXPIRE_AT_MS : LINEUP_MAX_AGE_MS)).toISOString();
-  return all<Candidate>(
-    `SELECT e.*, f.rank AS rank FROM emails e
+  const oldest = new Date(now.getTime() - (mode === "removed" ? EXPIRE_AT_MS : LINEUP_MAX_AGE_MS)).toISOString();
+  const rows = all<Candidate>(
+    `SELECT e.*, f.rank AS rank, f.frozen_until AS mark_frozen_until, c.name AS campaign_name
+     FROM emails e
      LEFT JOIN followup_marks f ON f.email_id = e.id
+     LEFT JOIN campaigns c ON c.id = e.campaign_id
      WHERE e.kind = 'first' AND e.status = 'sent' AND e.mailbox_id IS NOT NULL
-       AND e.sent_at > ? ${removed ? "" : "AND e.sent_at <= ?"}
        AND COALESCE(f.removed, 0) = ?
        AND NOT EXISTS (SELECT 1 FROM emails x WHERE x.kind = 'followup' AND x.lead_tab = e.lead_tab AND x.lead_key = e.lead_key AND x.status != 'cancelled')
        AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.kind = 'reply' AND COALESCE(r.category, '') != 'out_of_office'
                        AND ((r.lead_tab = e.lead_tab AND r.lead_key = e.lead_key) OR r.from_addr = e.to_addr))`,
-    ...(removed ? [oldest, 1] : [oldest, newest, 0]),
+    mode === "removed" ? 1 : 0,
   );
+  return rows.filter((r) => {
+    const fu = r.mark_frozen_until;
+    if (mode === "removed") return !!r.sent_at && r.sent_at > oldest;
+    if (mode === "frozen") return !!fu && fu > todayPkt;
+    // active: not currently frozen
+    if (fu && fu > todayPkt) return false;
+    if (fu) {
+      // Previously frozen and now unfrozen: give a full 7-day window starting from its unfreeze date.
+      const unfrozenMs = frozenStartMs(fu);
+      return !Number.isNaN(unfrozenMs) && now.getTime() - unfrozenMs < LINEUP_MAX_AGE_MS;
+    }
+    return !!r.sent_at && r.sent_at > oldest && r.sent_at <= newest;
+  });
 }
 
 /** Fit and email_reply from the sheet, per Lead. A sheet that can't be read just leaves Fit blank. */
@@ -119,25 +155,35 @@ async function sheetFacts(rows: Candidate[]): Promise<Map<number, { fit: string;
 }
 
 function toEntry(r: Candidate, fit: string, now: Date): LineupEntry {
-  const age = now.getTime() - new Date(r.sent_at!).getTime();
+  const sentMs = new Date(r.sent_at!).getTime();
+  const age = now.getTime() - sentMs;
+  const effStart = r.mark_frozen_until && !isFrozenDate(r.mark_frozen_until, now)
+    ? Math.max(sentMs, frozenStartMs(r.mark_frozen_until))
+    : sentMs;
   return {
-    emailId: r.id, mailboxId: r.mailbox_id!, leadTab: r.lead_tab, leadOrg: r.lead_org, leadName: r.lead_name,
+    emailId: r.id, mailboxId: r.mailbox_id!, campaignId: r.campaign_id, campaignName: r.campaign_name ?? "",
+    leadTab: r.lead_tab, leadOrg: r.lead_org, leadName: r.lead_name,
     toAddr: r.to_addr, subject: r.subject, sentAt: r.sent_at!, fit, rank: r.rank,
-    ageDays: Math.floor(age / DAY_MS), lastChance: age >= LAST_CHANCE_MS,
+    ageDays: Math.floor(age / DAY_MS), lastChance: now.getTime() - effStart >= LAST_CHANCE_MS,
+    frozenUntil: r.mark_frozen_until,
   };
 }
 
-export async function lineup(now: Date = new Date()): Promise<{ mailboxes: MailboxLineup[]; removed: LineupEntry[] }> {
-  const rows = candidates(now, false).filter((r) => !isSuppressed(r.to_addr));
-  const removedRows = candidates(now, true);
-  const facts = await sheetFacts([...rows, ...removedRows]);
+export async function lineup(now: Date = new Date()): Promise<{ mailboxes: MailboxLineup[]; removed: LineupEntry[]; frozenLineup: LineupEntry[] }> {
+  const todayPkt = pktDateKey(now);
+  const rows = candidates(now, "active").filter((r) => !isSuppressed(r.to_addr));
+  const removedRows = candidates(now, "removed");
+  const frozenRows = candidates(now, "frozen").filter((r) => !isSuppressed(r.to_addr));
+  const facts = await sheetFacts([...rows, ...removedRows, ...frozenRows]);
   const entries = rows.filter((r) => !facts.get(r.id)?.replied).map((r) => toEntry(r, facts.get(r.id)?.fit ?? "", now));
 
   const mailboxes = all<MailboxRow>("SELECT * FROM mailboxes ORDER BY id").map((mb): MailboxLineup => {
     const usage = dayUsage(mb.id, now);
     const pending = get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM emails WHERE kind = 'followup' AND mailbox_id = ? AND status IN (${inList(PENDING)})`,
-      mb.id,
+      `SELECT COUNT(*) AS n FROM emails
+       WHERE kind = 'followup' AND mailbox_id = ? AND status IN (${inList(PENDING)})
+         AND (frozen_until IS NULL OR frozen_until <= ?)`,
+      mb.id, todayPkt,
     )!.n;
     return {
       mailboxId: mb.id, email: mb.email, status: mb.status, dailyLimit: mb.daily_limit, followupShare: mb.followup_share,
@@ -147,7 +193,8 @@ export async function lineup(now: Date = new Date()): Promise<{ mailboxes: Mailb
     };
   });
   const removed = removedRows.map((r) => toEntry(r, facts.get(r.id)?.fit ?? "", now));
-  return { mailboxes: mailboxes.filter((m) => m.entries.length || m.pending || m.followupsSentToday || m.status === "ok"), removed };
+  const frozenLineup = frozenRows.filter((r) => !facts.get(r.id)?.replied).map((r) => toEntry(r, facts.get(r.id)?.fit ?? "", now));
+  return { mailboxes: mailboxes.filter((m) => m.entries.length || m.pending || m.followupsSentToday || m.status === "ok"), removed, frozenLineup };
 }
 
 // ---- Line-up actions ----
@@ -203,6 +250,68 @@ export function restoreToFollowup(emailId: number, now: Date = new Date()): void
   const e = firstEmail(emailId);
   if (!e.sent_at || now.getTime() - new Date(e.sent_at).getTime() >= EXPIRE_AT_MS) throw new Error("Too old to follow up now");
   run("UPDATE followup_marks SET removed = 0 WHERE email_id = ?", emailId);
+}
+
+/** Freeze selected Line-up entries (first emails) until a Pakistan-time date (YYYY-MM-DD). */
+export function freezeLineup(emailIds: number[], untilDate: string, now: Date = new Date()): number {
+  const until = validateFreezeUntil(untilDate, now);
+  const uniq = [...new Set(emailIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (!uniq.length) return 0;
+  return tx(() => {
+    let n = 0;
+    for (const id of uniq) {
+      const e = get<EmailRow>("SELECT * FROM emails WHERE id = ? AND kind = 'first' AND status = 'sent'", id);
+      if (!e) continue;
+      run(
+        "INSERT INTO followup_marks (email_id, frozen_until) VALUES (?, ?) ON CONFLICT(email_id) DO UPDATE SET frozen_until = excluded.frozen_until",
+        id, until,
+      );
+      n++;
+    }
+    return n;
+  });
+}
+
+/** Unfreeze selected Line-up entries immediately (gives them a fresh 7-day window starting today). */
+export function unfreezeLineup(emailIds: number[], now: Date = new Date()): number {
+  const today = pktDateKey(now);
+  const uniq = [...new Set(emailIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (!uniq.length) return 0;
+  return tx(() => {
+    let n = 0;
+    for (const id of uniq) {
+      n += run("UPDATE followup_marks SET frozen_until = ? WHERE email_id = ? AND frozen_until IS NOT NULL", today, id).changes;
+    }
+    return n;
+  });
+}
+
+/** Freeze selected To-review follow-up drafts until a Pakistan-time date (YYYY-MM-DD). */
+export function freezeFollowups(followupIds: number[], untilDate: string, now: Date = new Date()): number {
+  const until = validateFreezeUntil(untilDate, now);
+  const uniq = [...new Set(followupIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (!uniq.length) return 0;
+  return tx(() => {
+    let n = 0;
+    for (const id of uniq) {
+      n += run("UPDATE emails SET frozen_until = ? WHERE id = ? AND kind = 'followup' AND status IN ('draft','generating')", until, id).changes;
+    }
+    return n;
+  });
+}
+
+/** Unfreeze selected To-review follow-up drafts immediately (gives them a fresh 8-day window starting today). */
+export function unfreezeFollowups(followupIds: number[], now: Date = new Date()): number {
+  const today = pktDateKey(now);
+  const uniq = [...new Set(followupIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (!uniq.length) return 0;
+  return tx(() => {
+    let n = 0;
+    for (const id of uniq) {
+      n += run("UPDATE emails SET frozen_until = ? WHERE id = ? AND kind = 'followup' AND frozen_until IS NOT NULL", today, id).changes;
+    }
+    return n;
+  });
 }
 
 // ---- Preparing drafts ----
@@ -333,8 +442,11 @@ export function sendInterval(when: Exclude<SendWhen, { autoTz: true }>, now: Dat
 
 /** Confirm drafts: each Mailbox's spread at random times over the chosen interval (see sendInterval). */
 export function confirmFollowups(ids: number[] | "all", now: Date = new Date(), when: SendWhen = "today"): number {
-  const drafts = all<EmailRow>("SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND body != '' ORDER BY id")
-    .filter((e) => ids === "all" || ids.includes(e.id));
+  const todayPkt = pktDateKey(now);
+  const drafts = all<EmailRow>(
+    "SELECT * FROM emails WHERE kind = 'followup' AND status = 'draft' AND body != '' AND (frozen_until IS NULL OR frozen_until <= ?) ORDER BY id",
+    todayPkt,
+  ).filter((e) => ids === "all" || ids.includes(e.id));
 
   if (typeof when === "object" && "autoTz" in when && when.autoTz) {
     const fallbackTz = when.fallbackTz || DEFAULT_FALLBACK_TZ;
@@ -366,11 +478,13 @@ export function confirmFollowups(ids: number[] | "all", now: Date = new Date(), 
   }
 
   const win = sendInterval(when as Exclude<SendWhen, { autoTz: true }>, now);
-  // drafted follow-ups are cancelled once their first email is 8 days old: don't schedule past that
+  // drafted follow-ups are cancelled once their first email is 8 days old (or 8 days after unfreezing): don't schedule past that
   const late = drafts.filter((d) => {
     if (!d.prepared || !d.parent_email_id) return false;
     const p = get<{ sent_at: string | null }>("SELECT sent_at FROM emails WHERE id = ?", d.parent_email_id);
-    return !!p?.sent_at && Date.parse(p.sent_at) + EXPIRE_AT_MS < win.end.getTime();
+    if (!p?.sent_at) return false;
+    const baseMs = d.frozen_until ? Math.max(Date.parse(p.sent_at), frozenStartMs(d.frozen_until)) : Date.parse(p.sent_at);
+    return baseMs + EXPIRE_AT_MS < win.end.getTime();
   });
   if (late.length) {
     throw new Error(`${late.length === 1 ? "1 follow-up" : `${late.length} follow-ups`} would expire before that interval ends (first email turns 8 days old). Pick an earlier time.`);
@@ -402,15 +516,30 @@ export function repairFollowups(): number {
   return run("UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE kind = 'followup' AND status = 'confirmed'").changes;
 }
 
-/** Cancel prepared Follow-ups still unsent once their first email is 8 days old. */
+/** Cancel prepared Follow-ups still unsent once their first email is 8 days old (frozen drafts are protected until 8 days after unfreezing). */
 export function expireFollowups(now: Date = new Date()): number {
-  const cutoff = new Date(now.getTime() - EXPIRE_AT_MS).toISOString();
-  return run(
-    `UPDATE emails SET status = 'cancelled', last_error = 'expired: first email is 8 days old'
-     WHERE kind = 'followup' AND prepared = 1 AND status IN (${inList(PENDING)})
-       AND parent_email_id IN (SELECT id FROM emails WHERE sent_at <= ?)`,
-    cutoff,
-  ).changes;
+  const todayPkt = pktDateKey(now);
+  const pending = all<EmailRow & { parent_sent_at: string | null }>(
+    `SELECT e.*, p.sent_at AS parent_sent_at
+     FROM emails e LEFT JOIN emails p ON p.id = e.parent_email_id
+     WHERE e.kind = 'followup' AND e.prepared = 1 AND e.status IN (${inList(PENDING)})`,
+  );
+  const expiredIds = pending
+    .filter((e) => {
+      if (e.frozen_until && e.frozen_until > todayPkt) return false; // frozen: never expire
+      if (!e.parent_sent_at) return false;
+      const baseMs = e.frozen_until ? Math.max(Date.parse(e.parent_sent_at), frozenStartMs(e.frozen_until)) : Date.parse(e.parent_sent_at);
+      return baseMs + EXPIRE_AT_MS <= now.getTime();
+    })
+    .map((e) => e.id);
+  if (expiredIds.length === 0) return 0;
+  return tx(() => {
+    let n = 0;
+    for (const id of expiredIds) {
+      n += run("UPDATE emails SET status = 'cancelled', last_error = 'expired: first email is 8 days old' WHERE id = ?", id).changes;
+    }
+    return n;
+  });
 }
 
 /** Called every scheduler tick: once per Pakistan day, at or after 10:00, prepare drafts. */
@@ -426,6 +555,7 @@ export async function runDailyPreparation(now: Date = new Date()): Promise<numbe
 
 export type FollowupView = EmailRow & {
   mailbox_email: string | null;
+  campaign_name: string | null;
   parent_sent_at: string | null;
   parent_subject: string | null;
   parent_body: string | null;
@@ -436,8 +566,11 @@ export type FollowupView = EmailRow & {
 export function followupReview(now: Date = new Date()): FollowupView[] {
   const since = new Date(now.getTime() - 7 * DAY_MS).toISOString();
   return all<Omit<FollowupView, "resolved_tz"> & { parent_location: string | null }>(
-    `SELECT e.*, m.email AS mailbox_email, p.sent_at AS parent_sent_at, p.subject AS parent_subject, p.body AS parent_body, p.lead_location AS parent_location
-     FROM emails e LEFT JOIN mailboxes m ON m.id = e.mailbox_id LEFT JOIN emails p ON p.id = e.parent_email_id
+    `SELECT e.*, m.email AS mailbox_email, c.name AS campaign_name, p.sent_at AS parent_sent_at, p.subject AS parent_subject, p.body AS parent_body, p.lead_location AS parent_location
+     FROM emails e
+     LEFT JOIN mailboxes m ON m.id = e.mailbox_id
+     LEFT JOIN campaigns c ON c.id = e.campaign_id
+     LEFT JOIN emails p ON p.id = e.parent_email_id
      WHERE e.kind = 'followup'
        AND (e.status IN ('generating','draft','scheduled','sending') OR (e.status IN ('sent','bounced','failed') AND COALESCE(e.sent_at, e.created_at) >= ?))
      ORDER BY CASE e.status WHEN 'generating' THEN 0 WHEN 'draft' THEN 1 WHEN 'scheduled' THEN 2 WHEN 'sending' THEN 3 ELSE 4 END,

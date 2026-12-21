@@ -21,7 +21,7 @@ const { saveAttachment, attachToCampaign, loadAttachmentsForEmail, deleteAttachm
 const { createCampaign, updateCampaign, setCampaignMailboxes, briefOf, getCampaign, schedule, campaignDetail } = await import("../lib/campaigns.ts");
 const { sendTestEmail } = await import("../lib/sender.ts");
 const { listReplies } = await import("../lib/replies.ts");
-const { followupReview, confirmFollowups } = await import("../lib/followups.ts");
+const { followupReview, confirmFollowups, lineup, freezeLineup, unfreezeLineup, freezeFollowups, unfreezeFollowups, expireFollowups } = await import("../lib/followups.ts");
 const { stats } = await import("../lib/stats.ts");
 const { buildDraftMessages } = await import("../lib/prompts.ts");
 const { savedLinks, setSavedLinks } = await import("../lib/settings.ts");
@@ -320,4 +320,67 @@ test("ICP presets seed Healthcare Clinics & Specialty F&B Wholesalers and queue 
   assert.ok(listFinderRuns().some((x) => x.id === r.id));
 
   deletePreset(custom.id);
+});
+
+test("Freezing Line-up and To-review follow-ups hides them until the reappear date without expiring", async () => {
+  const mbId = createMailbox({
+    email: "freeze@features.test", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1,
+  });
+  const cid = createCampaign("Freeze Startups");
+  setCampaignMailboxes(cid, [mbId]);
+
+  const dec21 = new Date("2026-12-21T10:00:00+05:00");
+  const dec17 = new Date("2026-12-17T10:00:00+05:00").toISOString(); // 4 days old on Dec 21
+  const jan05 = new Date("2027-01-05T10:00:00+05:00");
+
+  // 1) Line-up candidate (first email sent Dec 17)
+  const lu1 = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, sent_at)
+     VALUES (?, ?, 'first', 'AI Startups', 'fz1', 'FrozenCo', 'Alice', 'alice@frozenco.test', 'hi', 'body', 'sent', ?)`,
+    cid, mbId, dec17,
+  ).lastInsertRowid;
+  // 2) Draft follow-up in To review (first email sent Dec 17)
+  const p2 = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, sent_at)
+     VALUES (?, ?, 'first', 'AI Startups', 'fz2', 'DraftFrozenCo', 'Bob', 'bob@draftfrozen.test', 'hi', 'body', 'sent', ?)`,
+    cid, mbId, dec17,
+  ).lastInsertRowid;
+  const fu2 = run(
+    `INSERT INTO emails (campaign_id, mailbox_id, kind, parent_email_id, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, prepared)
+     VALUES (?, ?, 'followup', ?, 'AI Startups', 'fz2', 'DraftFrozenCo', 'Bob', 'bob@draftfrozen.test', 'Re: hi', 'quick bump', 'draft', 1)`,
+    cid, mbId, p2,
+  ).lastInsertRowid;
+
+  // Freeze both until 2027-01-05
+  assert.equal(freezeLineup([lu1], "2027-01-05", dec21), 1);
+  assert.equal(freezeFollowups([fu2], "2027-01-05", dec21), 1);
+
+  // On Dec 21: hidden from active Line-up, shown in frozenLineup, doesn't count against pending quota
+  const luDec21 = await lineup(dec21);
+  const mbDec21 = luDec21.mailboxes.find((m) => m.mailboxId === mbId)!;
+  assert.equal(mbDec21.entries.some((e) => e.emailId === lu1), false);
+  assert.equal(mbDec21.pending, 0);
+  assert.equal(luDec21.frozenLineup.some((e) => e.emailId === lu1 && e.frozenUntil === "2027-01-05"), true);
+
+  // On Dec 28 (>8 days after Dec 17): frozen draft must NOT expire and must NOT be confirmed by confirmFollowups("all")
+  const dec28 = new Date("2026-12-28T10:00:00+05:00");
+  assert.equal(expireFollowups(dec28), 0);
+  assert.equal(confirmFollowups("all", dec28, "today"), 0);
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", fu2)!.status, "draft");
+
+  // On Jan 5: Line-up entry automatically reappears and draft can be confirmed
+  const luJan05 = await lineup(jan05);
+  const mbJan05 = luJan05.mailboxes.find((m) => m.mailboxId === mbId)!;
+  assert.equal(mbJan05.entries.some((e) => e.emailId === lu1), true);
+  assert.equal(luJan05.frozenLineup.some((e) => e.emailId === lu1), false);
+  assert.equal(confirmFollowups([fu2], jan05, "today"), 1);
+  assert.equal(get<{ status: string }>("SELECT status FROM emails WHERE id = ?", fu2)!.status, "scheduled");
+
+  // Manual unfreeze works immediately
+  assert.equal(freezeLineup([lu1], "2027-02-01", jan05), 1);
+  assert.equal(unfreezeLineup([lu1], jan05), 1);
+  const luAfterUnfreeze = await lineup(jan05);
+  assert.equal(luAfterUnfreeze.mailboxes.find((m) => m.mailboxId === mbId)!.entries.some((e) => e.emailId === lu1), true);
+  // unfreezeFollowups smoke check
+  assert.equal(unfreezeFollowups([fu2], jan05), 1);
 });
