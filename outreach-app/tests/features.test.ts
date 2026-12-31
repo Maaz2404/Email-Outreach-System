@@ -310,11 +310,15 @@ test("ICP presets seed Healthcare Clinics & Specialty F&B Wholesalers and queue 
   const updated = updatePreset(custom.id, { headcount_max: 15 });
   assert.equal(updated.headcount_max, 15);
 
-  const r = createFinderRun({ presetId: defaults[0].id, batchSize: 12, budgetMode: "subpenny", extraNotes: "Dubai dental only" });
+  const r = createFinderRun({ presetId: defaults[0].id, batchSize: 60, budgetMode: "subpenny", extraNotes: "Dubai dental only" });
   assert.equal(r.status, "queued");
+  assert.equal(r.batch_size, 60);
   assert.equal(r.target_tab, "Healthcare Clinics");
+  assert.ok(r.prompt.includes("find 60 signal-verified leads"));
   assert.ok(r.prompt.includes("Dubai dental only"));
-  assert.ok(r.prompt.includes("NEVER include catch-all"));
+  assert.ok(r.prompt.includes("treg.google.maps.reviews:free"));
+  assert.ok(r.prompt.includes("filtrat.people.email.verify.resolve_catchall:free"));
+  assert.ok(r.prompt.includes("NEVER include unresolved catch-all"));
 
   const done = updateFinderRun(r.id, { status: "done", hot_count: 6, warm_count: 4, spend_usd: 0.08, summary: "10 leads added" });
   assert.equal(done.status, "done");

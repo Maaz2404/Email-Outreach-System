@@ -125,10 +125,10 @@ export function buildFinderPrompt(
   p: IcpPresetRow,
   opts: { batchSize?: number; budgetMode?: "free" | "subpenny"; extraNotes?: string; runId?: number } = {},
 ): string {
-  const n = Math.max(1, Math.min(30, Math.trunc(Number(opts.batchSize ?? 15) || 15)));
+  const n = Math.max(1, Math.trunc(Number(opts.batchSize ?? 15) || 15));
   const budget = opts.budgetMode === "subpenny"
-    ? "Free Monid tools first ($0), then you are pre-approved for up to $0.15 in sub-penny Monid calls (crawl4ai Maps places/reviews $0.00014 + reversecontact SMTP verify $0.005) on Hot/Warm leads only."
-    : "Strictly $0.00 FREE tools only (apollo /mixed_people/api_search, tinyfish /free/search & /free/fetch, sft /free/linkedin/*, sft /free/instagram/*, sft /free/people/enrich, dns.google MX). Ask before any paid call.";
+    ? "Exhaust BOTH Treg :free daily pools (resets 00:00 UTC) and Monid $0.00 free endpoints fully first, then pre-approved for small paid overflow (Apify initial mass scrape, Treg paid overflow without :free capped via max_cost_usd, or sub-penny Monid calls) on qualified Hot/Warm leads."
+    : "Strictly $0.00 FREE pools only — combine BOTH Treg :free daily endpoints and Monid $0.00 endpoints fully first (ask before any paid Apify/overflow call).";
 
   const lines = [
     `Run lead-router to find ${n} signal-verified leads for preset "${p.name}" and save them to the existing "${p.target_tab}" tab in Lead Engine (A:Y format, dedupe across all tabs first).`,
@@ -145,9 +145,17 @@ export function buildFinderPrompt(
     p.hot_signals ? `- Hot Signals to Prioritize: ${p.hot_signals}` : "",
     opts.extraNotes?.trim() ? `- Extra Focus for This Run: ${opts.extraNotes.trim()}` : "",
     "",
+    `3-Stage Funnel & Tooling (Combine Treg :free + Monid $0.00 Daily Pools):`,
+    `1. Mass Initial List: Start by pulling a broad candidate list via Apify (Google Maps / directory scraper) or bulk search (treg.google.serp.maps:free, treg.companies.search:free, Monid apollo /mixed_people/api_search).`,
+    `2. Qualify & Discard First: Enforce headcount/revenue/geo/exclusions via $0.00 endpoints (treg.companies.enrich:free, hunter.companies.enrich:free, treg.people.search:free, treg.people.enrich:free, parallel.people.search:free, crawl4ai.web.extract.structured:free, treg.web.extract:free, Monid tinyfish /free/fetch) and DISCARD irrelevant rows before spending nourishment calls.`,
+    `3. Nourish Qualified Leads Only:`,
+    `   - LinkedIn (endpoint FIRST, before preview/Chrome browser): treg.linkedin.user.profile:free, treg.linkedin.user.posts:free, treg.linkedin.company.profile:free, treg.linkedin.company.posts:free + Monid sft /free/linkedin/*. Only fall back to preview browser if endpoints miss or daily free pools run out.`,
+    `   - Buying signals & hooks ($0.00): treg.google.maps.reviews:free, crawl4ai.trustpilot.business.reviews:free, treg.meta-ads.library.advertiser:free, treg.meta-ads.library.search:free, scrapecreators.v1-google-company-ads:free, treg.instagram.user.profile:free & posts:free (+ Monid sft /free/instagram/*), hirebase.companies.jobs:free, anyapi.linkedin.search.jobs:free, treg.google.serp.news:free, treg.web.search.news:free, and treg.youtube.search.videos:free / treg.x.user.posts:free / treg.reddit.search.posts:free for Column R.`,
+    `   - Email find, SMTP verify & catch-all resolution ($0.00): treg.people.email.find:free, blitzapi.people.email.find:free, thecompaniesapi.companies.email_pattern:free + Monid sft /free/people/enrich → verify via treg.people.email.verify:free, tomba.people.email.verify:free (50/day), millionverifier.people.email.verify:free → resolve catch-alls via filtrat.people.email.verify.resolve_catchall:free.`,
+    "",
     `Execution & Hygiene Rules:`,
     `- Spend policy: ${budget}`,
-    `- Direct decision-maker work email first; NEVER include catch-all addresses. If only a generic inbox exists, flag as "Generic business inbox" and cap Fit at Warm (never Hot).`,
+    `- Direct decision-maker work email first; resolve catch-alls via filtrat.people.email.verify.resolve_catchall:free and NEVER include unresolved catch-all addresses. If only a generic inbox exists, flag as "Generic business inbox" and cap Fit at Warm (never Hot).`,
     `- Confirm an active LinkedIn /in/ profile (cross-check against website to drop fake/copycat profiles) and fill column R ("Personal hook / common ground") on every row.`,
   ];
   return lines.filter((l, i, arr) => l !== "" || (i > 0 && arr[i - 1] !== "")).join("\n").trim();
@@ -165,7 +173,7 @@ export function createFinderRun(input: {
 }): FinderRunRow {
   const preset = getPreset(input.presetId);
   if (!preset) throw new Error("ICP preset not found");
-  const batchSize = Math.max(1, Math.min(30, Math.trunc(Number(input.batchSize ?? 15) || 15)));
+  const batchSize = Math.max(1, Math.trunc(Number(input.batchSize ?? 15) || 15));
   const budgetMode: "free" | "subpenny" = input.budgetMode === "subpenny" ? "subpenny" : "free";
   const extraNotes = (input.extraNotes ?? "").trim();
   const id = run(
