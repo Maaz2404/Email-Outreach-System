@@ -27,14 +27,17 @@ CREATE TABLE IF NOT EXISTS mailboxes (
 CREATE TABLE IF NOT EXISTS campaigns (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
-  method TEXT NOT NULL DEFAULT 'four_step',   -- four_step | example
+  method TEXT NOT NULL DEFAULT 'four_step',   -- four_step | example | locked_offer
   personalisation TEXT NOT NULL DEFAULT '', who_am_i TEXT NOT NULL DEFAULT '',
   offer TEXT NOT NULL DEFAULT '', cta TEXT NOT NULL DEFAULT '',
   example_email TEXT NOT NULL DEFAULT '',
   subject_guide TEXT NOT NULL DEFAULT '',     -- 4-step subject line (guidance or exact)
   example_subject TEXT NOT NULL DEFAULT '',   -- subject of the Example email
+  locked_subject TEXT NOT NULL DEFAULT '',    -- locked_offer subject template (supports {{...}} slots)
+  locked_template TEXT NOT NULL DEFAULT '',   -- locked_offer body template (only {{...}} slots filled by LLM)
   model_emails TEXT NOT NULL DEFAULT '[]',    -- JSON string[]
   signature TEXT NOT NULL DEFAULT '',         -- auto-attached campaign signature (supports [label](url))
+  rules TEXT NOT NULL DEFAULT '',             -- required rules / must-do instructions for the LLM
   constraints TEXT NOT NULL DEFAULT '',       -- hard constraints / don't-do rules for the LLM
   ab_enabled INTEGER NOT NULL DEFAULT 0,      -- 1 = A/B test enabled (50/50 split)
   variant_b TEXT,                             -- JSON DraftingBrief for Variant B
@@ -199,7 +202,10 @@ function migrate(d: DatabaseSync): void {
   add("followup_marks", "frozen_until", "TEXT");
   add("campaigns", "subject_guide", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "example_subject", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "locked_subject", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "locked_template", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "signature", "TEXT NOT NULL DEFAULT ''");
+  add("campaigns", "rules", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "constraints", "TEXT NOT NULL DEFAULT ''");
   add("campaigns", "ab_enabled", "INTEGER NOT NULL DEFAULT 0");
   add("campaigns", "variant_b", "TEXT");
@@ -273,11 +279,12 @@ export interface MailboxRow {
   created_at: string;
 }
 export interface CampaignRow {
-  id: number; name: string; method: "four_step" | "example";
+  id: number; name: string; method: "four_step" | "example" | "locked_offer";
   personalisation: string; who_am_i: string; offer: string; cta: string;
   example_email: string; model_emails: string;
   subject_guide: string; example_subject: string;
-  signature: string; constraints: string;
+  locked_subject: string; locked_template: string;
+  signature: string; rules: string; constraints: string;
   ab_enabled: number; variant_b: string | null;
   status: "setup" | "running" | "paused" | "archived";
   period_start: string | null; period_end: string | null; created_at: string;

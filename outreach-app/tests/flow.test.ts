@@ -17,7 +17,7 @@ delete process.env.SHEET_ID;
 const { all, get, run } = await import("../lib/db.ts");
 const { createMailbox, getMailbox, listMailboxes, updateMailbox } = await import("../lib/mailboxes.ts");
 const { imapAuth } = await import("../lib/mail.ts");
-const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup, updateCampaign, getCampaign, campaignMailboxIds, discardAllDrafts, forgetLeads } = await import("../lib/campaigns.ts");
+const { createCampaign, setCampaignMailboxes, confirm, schedule, manualFollowup, updateCampaign, getCampaign, campaignMailboxIds, discardAllDrafts, forgetLeads, pickAbVariants } = await import("../lib/campaigns.ts");
 const { sendDue } = await import("../lib/sender.ts");
 const { processInbound } = await import("../lib/replies.ts");
 const { isSuppressed } = await import("../lib/suppression.ts");
@@ -228,6 +228,35 @@ test("Weighted mailbox split (60:40) and changing split anytime", () => {
   // changing split anytime rebalances confirmed (unscheduled) emails immediately
   setCampaignMailboxes(cid, [mbA, mbB], { [mbA]: 80, [mbB]: 20 });
   assert.deepEqual(countByMb(), { [mbA]: 8, [mbB]: 2 }, "updating to 80:20 rebalances confirmed emails to 8 and 2");
+
+  // 3-mailbox split after heavy historical sent emails on 1 mailbox must still divide new batches across all 3
+  const mbC = createMailbox({ email: "split-c@test.local", password: "pw", smtp_host: "127.0.0.1", smtp_port: port, smtp_secure: false, imap_host: "127.0.0.1", imap_port: 1 });
+  const cid3 = createCampaign("ThreeMailboxAfterHistory");
+  setCampaignMailboxes(cid3, [mbA]);
+  for (let i = 0; i < 30; i++) {
+    run(
+      `INSERT INTO emails (campaign_id, mailbox_id, kind, lead_tab, lead_key, lead_org, lead_name, to_addr, subject, body, status, sent_at)
+       VALUES (?, ?, 'first', 'Healthcare Clinics', ?, 'Org', 'Lead', ?, 'hi', 'body', 'sent', datetime('now'))`,
+      cid3, mbA, `hist.test|h${i}`, `h${i}@hist.test`,
+    );
+  }
+  setCampaignMailboxes(cid3, [mbA, mbB, mbC], { [mbA]: 34, [mbB]: 33, [mbC]: 33 });
+  for (let i = 0; i < 9; i++) seedEmail(cid3, `new${i}@hist.test`, `hist.test|n${i}`);
+  assert.equal(confirm(cid3, "all"), 9);
+  const confirmedByMb = Object.fromEntries(
+    all<{ mailbox_id: number; n: number }>(
+      "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND status = 'confirmed' GROUP BY mailbox_id",
+      cid3,
+    ).map((r) => [r.mailbox_id, r.n]),
+  );
+  assert.deepEqual(confirmedByMb, { [mbA]: 3, [mbB]: 3, [mbC]: 3 }, "all 3 mailboxes get equal share despite 30 historical sent emails on mbA");
+
+  // pickAbVariants randomly splits 50/50 within a batch (never stuck on B)
+  const batch10 = pickAbVariants(10);
+  assert.equal(batch10.filter((v) => v === "A").length, 5);
+  assert.equal(batch10.filter((v) => v === "B").length, 5);
+  assert.deepEqual(pickAbVariants(1, () => 0.1), ["A"]);
+  assert.deepEqual(pickAbVariants(1, () => 0.9), ["B"]);
 });
 
 test("Separate IMAP credentials: create, mask in list, preserve on edit, clear on disable", () => {

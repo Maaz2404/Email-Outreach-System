@@ -5,7 +5,10 @@ import { findLead, readLeadList } from "./sheets.ts";
 import { isValidEmail, normalizeEmail } from "./leadIdentity.ts";
 import { isSuppressed } from "./suppression.ts";
 import { assignEqually, dailyVolumeWarnings, randomTimes } from "./schedule.ts";
-import { buildDraftMessages, extractJson, type DraftingBrief } from "./prompts.ts";
+import {
+  assembleLockedOffer, buildDraftMessages, buildLockedOfferMessages, extractJson, planLockedOffer,
+  type DraftingBrief, type Method,
+} from "./prompts.ts";
 import { chat } from "./llm.ts";
 import { copyCampaignAttachments, listCampaignAttachments } from "./attachments.ts";
 import { businessWindows, DEFAULT_FALLBACK_TZ, randomTimesInWindows, resolveTimezone } from "./timezone.ts";
@@ -21,6 +24,11 @@ export function getCampaign(id: number): CampaignRow {
   return c;
 }
 
+const VALID_METHODS: Method[] = ["four_step", "example", "locked_offer"];
+function normalizeMethod(v: unknown, fallback: Method): Method {
+  return VALID_METHODS.includes(v as Method) ? (v as Method) : fallback;
+}
+
 export function parseVariantB(c: CampaignRow): DraftingBrief {
   const base: DraftingBrief = {
     method: c.method,
@@ -31,15 +39,18 @@ export function parseVariantB(c: CampaignRow): DraftingBrief {
     example_email: c.example_email,
     subject_guide: c.subject_guide,
     example_subject: c.example_subject,
+    locked_subject: c.locked_subject ?? "",
+    locked_template: c.locked_template ?? "",
     model_emails: JSON.parse(c.model_emails || "[]"),
     signature: c.signature ?? "",
+    rules: c.rules ?? "",
     constraints: c.constraints ?? "",
   };
   if (!c.variant_b) return base;
   try {
     const raw = JSON.parse(c.variant_b) as Partial<DraftingBrief>;
     return {
-      method: raw.method === "example" ? "example" : raw.method === "four_step" ? "four_step" : base.method,
+      method: normalizeMethod(raw.method, base.method),
       personalisation: typeof raw.personalisation === "string" ? raw.personalisation : base.personalisation,
       who_am_i: typeof raw.who_am_i === "string" ? raw.who_am_i : base.who_am_i,
       offer: typeof raw.offer === "string" ? raw.offer : base.offer,
@@ -47,8 +58,11 @@ export function parseVariantB(c: CampaignRow): DraftingBrief {
       example_email: typeof raw.example_email === "string" ? raw.example_email : base.example_email,
       subject_guide: typeof raw.subject_guide === "string" ? raw.subject_guide : base.subject_guide,
       example_subject: typeof raw.example_subject === "string" ? raw.example_subject : base.example_subject,
+      locked_subject: typeof raw.locked_subject === "string" ? raw.locked_subject : base.locked_subject,
+      locked_template: typeof raw.locked_template === "string" ? raw.locked_template : base.locked_template,
       model_emails: Array.isArray(raw.model_emails) ? raw.model_emails.map(String).filter((s) => s.trim()) : base.model_emails,
       signature: typeof raw.signature === "string" ? raw.signature : base.signature,
+      rules: typeof raw.rules === "string" ? raw.rules : base.rules,
       constraints: typeof raw.constraints === "string" ? raw.constraints : base.constraints,
     };
   } catch {
@@ -67,8 +81,11 @@ export function briefOf(c: CampaignRow, variant: "A" | "B" = "A"): DraftingBrief
     example_email: c.example_email,
     subject_guide: c.subject_guide,
     example_subject: c.example_subject,
+    locked_subject: c.locked_subject ?? "",
+    locked_template: c.locked_template ?? "",
     model_emails: JSON.parse(c.model_emails || "[]"),
     signature: c.signature ?? "",
+    rules: c.rules ?? "",
     constraints: c.constraints ?? "",
   };
 }
@@ -99,21 +116,24 @@ export function createCampaign(name: string, copyFrom?: number): number {
   // Copies the Drafting brief only: Mailboxes, period, status and emails stay with the original.
   const src = getCampaign(copyFrom);
   const newId = run(
-    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, constraints, ab_enabled, variant_b)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.model_emails, src.signature ?? "", src.constraints ?? "", src.ab_enabled, src.variant_b,
+    `INSERT INTO campaigns (name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, locked_subject, locked_template, model_emails, signature, rules, constraints, ab_enabled, variant_b)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    name.trim(), src.method, src.personalisation, src.who_am_i, src.offer, src.cta, src.example_email, src.subject_guide, src.example_subject, src.locked_subject ?? "", src.locked_template ?? "", src.model_emails, src.signature ?? "", src.rules ?? "", src.constraints ?? "", src.ab_enabled, src.variant_b,
   ).lastInsertRowid;
   copyCampaignAttachments(copyFrom, newId);
   return newId;
 }
 
-const EDITABLE = ["name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email", "subject_guide", "example_subject", "signature", "constraints"] as const;
+const EDITABLE = [
+  "name", "method", "personalisation", "who_am_i", "offer", "cta", "example_email",
+  "subject_guide", "example_subject", "locked_subject", "locked_template", "signature", "rules", "constraints",
+] as const;
 
 export function updateCampaign(id: number, patch: Record<string, unknown>): void {
   const c = getCampaign(id);
   for (const k of EDITABLE) {
     if (patch[k] === undefined) continue;
-    if (k === "method" && !["four_step", "example"].includes(String(patch[k]))) throw new Error("Invalid method");
+    if (k === "method" && !VALID_METHODS.includes(String(patch[k]) as Method)) throw new Error("Invalid method");
     run(`UPDATE campaigns SET ${k} = ? WHERE id = ?`, String(patch[k]), id);
   }
   if (patch.model_emails !== undefined) {
@@ -133,7 +153,7 @@ export function updateCampaign(id: number, patch: Record<string, unknown>): void
     } else if (typeof patch.variant_b === "object") {
       const vb = patch.variant_b as Partial<DraftingBrief>;
       const clean: DraftingBrief = {
-        method: vb.method === "example" ? "example" : "four_step",
+        method: normalizeMethod(vb.method, "four_step"),
         personalisation: String(vb.personalisation ?? ""),
         who_am_i: String(vb.who_am_i ?? ""),
         offer: String(vb.offer ?? ""),
@@ -141,8 +161,11 @@ export function updateCampaign(id: number, patch: Record<string, unknown>): void
         example_email: String(vb.example_email ?? ""),
         subject_guide: String(vb.subject_guide ?? ""),
         example_subject: String(vb.example_subject ?? ""),
+        locked_subject: String(vb.locked_subject ?? ""),
+        locked_template: String(vb.locked_template ?? ""),
         model_emails: Array.isArray(vb.model_emails) ? vb.model_emails.map(String).filter((s) => s.trim()) : [],
         signature: String(vb.signature ?? ""),
+        rules: String(vb.rules ?? ""),
         constraints: String(vb.constraints ?? ""),
       };
       run("UPDATE campaigns SET variant_b = ? WHERE id = ?", JSON.stringify(clean), id);
@@ -195,7 +218,7 @@ function rebalanceConfirmed(campaignId: number): void {
   ).map((r) => r.id);
   if (confirmed.length === 0) return;
   const rows = all<{ mailbox_id: number; n: number }>(
-    "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND mailbox_id IS NOT NULL AND status NOT IN ('cancelled','draft','generating','confirmed') GROUP BY mailbox_id",
+    "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND mailbox_id IS NOT NULL AND status IN ('scheduled','sending') GROUP BY mailbox_id",
     campaignId,
   );
   const existing = new Map(mailboxes.map((id) => [id, 0]));
@@ -231,12 +254,25 @@ export function reassignFromMailbox(campaignId: number, fromMailbox: number): nu
 
 function mailboxLoad(campaignId: number, mailboxIds: number[]): Map<number, number> {
   const rows = all<{ mailbox_id: number; n: number }>(
-    "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND mailbox_id IS NOT NULL AND status NOT IN ('cancelled','draft','generating') GROUP BY mailbox_id",
+    "SELECT mailbox_id, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND mailbox_id IS NOT NULL AND status IN ('confirmed','scheduled','sending') GROUP BY mailbox_id",
     campaignId,
   );
   const m = new Map(mailboxIds.map((id) => [id, 0]));
   for (const r of rows) if (m.has(r.mailbox_id)) m.set(r.mailbox_id, r.n);
   return m;
+}
+
+/** Randomly split n newly drafted leads 50/50 between Variant A and Variant B (coin flip for any odd lead). */
+export function pickAbVariants(n: number, rand: () => number = Math.random): ("A" | "B")[] {
+  if (n <= 0) return [];
+  const half = Math.floor(n / 2);
+  const out: ("A" | "B")[] = [...Array<"A">(half).fill("A"), ...Array<"B">(half).fill("B")];
+  if (n % 2 === 1) out.push(rand() < 0.5 ? "A" : "B");
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }
 
 // ---- drafting ----
@@ -281,33 +317,18 @@ export async function draftLeads(campaignId: number, tab: string, refs: { key: s
     });
   }
 
-  // Assign A/B variants 50/50 when A/B testing is enabled, balanced against existing non-cancelled first emails.
-  let countA = 0;
-  let countB = 0;
-  if (c.ab_enabled) {
-    const counts = all<{ variant: string; n: number }>(
-      "SELECT variant, COUNT(*) AS n FROM emails WHERE campaign_id = ? AND kind = 'first' AND status != 'cancelled' GROUP BY variant",
-      campaignId,
-    );
-    for (const r of counts) {
-      if (r.variant === "B") countB = r.n;
-      else countA = r.n;
-    }
-  }
+  // Randomly split newly drafted leads 50/50 between A and B when A/B testing is enabled,
+  // independent of older pre-A/B sent emails so new batches don't get stuck on Variant B.
+  const variants = c.ab_enabled ? pickAbVariants(toCreate.length) : toCreate.map(() => "A" as const);
 
   const ids = tx(() =>
-    toCreate.map((l) => {
-      let variant: "A" | "B" = "A";
-      if (c.ab_enabled) {
-        if (countB < countA) { variant = "B"; countB++; }
-        else { variant = "A"; countA++; }
-      }
-      return run(
+    toCreate.map((l, idx) =>
+      run(
         `INSERT INTO emails (campaign_id, kind, lead_tab, lead_key, lead_row, lead_org, lead_name, lead_location, variant, to_addr, status)
          VALUES (?, 'first', ?, ?, ?, ?, ?, ?, ?, ?, 'generating')`,
-        campaignId, tab, l.key, l.row, l.org, l.name, l.location, variant, l.to,
-      ).lastInsertRowid;
-    }),
+        campaignId, tab, l.key, l.row, l.org, l.name, l.location, variants[idx], l.to,
+      ).lastInsertRowid,
+    ),
   );
   void generateDrafts(ids);
   return { created: ids.length, rejected };
@@ -343,12 +364,28 @@ async function generateOne(id: number): Promise<void> {
   const list = await readLeadList(e.lead_tab);
   const lead = findLead(list, e.lead_key);
   if (!lead) throw new Error("Lead no longer on the sheet");
-  const content = await chat(buildDraftMessages(briefOf(c, e.variant), lead.fields, senderFirstName(), instruction));
-  const out = extractJson<{ subject?: string; body?: string }>(content);
-  if (!out?.body) throw new Error("LLM did not return a subject/body JSON");
+  const brief = briefOf(c, e.variant);
+  let subject = "";
+  let body = "";
+  if (brief.method === "locked_offer") {
+    const plan = planLockedOffer(brief);
+    if (!plan.needsLlm) {
+      ({ subject, body } = assembleLockedOffer(plan, ""));
+    } else {
+      const { messages } = buildLockedOfferMessages(brief, lead.fields, senderFirstName(), instruction);
+      const content = await chat(messages, { temperature: 0.3 });
+      ({ subject, body } = assembleLockedOffer(plan, content));
+    }
+  } else {
+    const content = await chat(buildDraftMessages(brief, lead.fields, senderFirstName(), instruction));
+    const out = extractJson<{ subject?: string; body?: string }>(content);
+    if (!out?.body) throw new Error("LLM did not return a subject/body JSON");
+    subject = String(out.subject ?? "").trim();
+    body = String(out.body).trim();
+  }
   run(
     "UPDATE emails SET subject = ?, body = ?, status = 'draft', last_error = NULL WHERE id = ? AND status = 'generating'",
-    String(out.subject ?? "").trim(), String(out.body).trim(), id,
+    subject, body, id,
   );
 }
 
@@ -499,9 +536,19 @@ export function schedule(
       : "Nothing waiting for a time: every queued email is already scheduled.");
   }
 
-  // any email whose Mailbox left the campaign gets a new one
-  const orphans = pending.filter((p) => p.mailbox_id === null || !mailboxes.includes(p.mailbox_id));
-  const reassigned = orphans.length ? assignEqually(orphans.map((o) => o.id), mailboxes, mailboxLoad(campaignId, mailboxes), campaignMailboxWeights(campaignId)) : new Map();
+  // When rescheduling everything (includeScheduled), rebalance all pending emails across the current
+  // campaign mailboxes; otherwise only assign mailboxes for orphans whose mailbox left the campaign.
+  const toAssign = includeScheduled
+    ? pending
+    : pending.filter((p) => p.mailbox_id === null || !mailboxes.includes(p.mailbox_id));
+  const reassigned = toAssign.length
+    ? assignEqually(
+        toAssign.map((o) => o.id),
+        mailboxes,
+        includeScheduled ? new Map() : mailboxLoad(campaignId, mailboxes),
+        campaignMailboxWeights(campaignId),
+      )
+    : new Map<number, number>();
   const byMailbox = new Map<number, { id: number; lead_location: string }[]>();
   for (const p of pending) {
     const mb = reassigned.get(p.id) ?? p.mailbox_id!;

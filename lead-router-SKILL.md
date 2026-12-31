@@ -1,6 +1,6 @@
 ---
 name: "lead-router"
-description: "Orchestrates lead research & outreach-prep runs for Maaz's active ICPs (Healthcare Clinics & Specialty F&B Wholesalers in GCC/SEA), enforcing seasonal geo gates, strict 5-25 staff filters, Monid MCP free-first tooling, and mandatory Personal hook / common ground."
+description: "Orchestrates lead research & outreach-prep runs for Maaz's active ICPs (Healthcare Clinics & Specialty F&B Wholesalers in GCC/SEA), enforcing seasonal geo gates, strict 5-25 staff filters, a 3-stage funnel (mass scrape → qualify/discard → nourish), combined Treg :free + Monid free-first tooling, and mandatory Personal hook / common ground."
 ---
 
 # Lead Router (orchestrator)
@@ -36,8 +36,12 @@ Extract: ICP named or implied (`Healthcare Clinics` or `Specialty F&B Wholesaler
 | Ambiguous one-liner ('leads?') | Ask ONE question: which ICP (`Healthcare Clinics` or `Specialty F&B Wholesalers`) + how many (default 10–15) |
 
 ### Core Rules
-- **Micro-lists over broad scrapes:** Prioritize signal-verified quality over volume. Drop any candidate that fails hard filters before spending enrichment or verification calls.
-- **Email & catch-all policy:** Verify a direct decision-maker work email first. **Never include catch-all addresses** (reject/blank them). If only a generic business/trade inbox (`orders@`, `sales@`, `info@`) exists, explicitly flag it as `Generic business inbox` and **never score the row as Hot** (max Warm).
+- **3-stage funnel (Mass Scrape → Qualify & Discard → Nourish):**
+  1. **Mass Initial List:** Start by pulling a broad raw candidate list using Apify (e.g., Google Maps / directory scrapers) or another bulk search/scrape tool.
+  2. **Qualify & Discard First:** Before spending nourishment calls, run fast free qualification (`treg.companies.enrich:free`, `hunter.companies.enrich:free`, `treg.companies.search:free`, `treg.google.serp.maps:free`, `crawl4ai.web.extract.structured:free`, `treg.web.extract:free`, `treg.web.crawl:free`, Monid `apollo /mixed_people/api_search`, `tinyfish /free/fetch`) to enforce hard filters (5–25 staff, $300K–$3M revenue, geo gate, founder/owner-led, no excluded chains). **Immediately discard irrelevant rows.**
+  3. **Nourish Qualified Leads Only:** Run full signal mining, LinkedIn activity, personal hooks, and email finding/SMTP verification only on surviving qualified leads, combining **both** Treg `:free` and Monid `$0.00` daily pools to maximize daily throughput.
+- **LinkedIn endpoint-first:** Use Treg (`treg.linkedin.user.profile:free`, `treg.linkedin.user.posts:free`, `treg.linkedin.company.profile:free`, `treg.linkedin.company.posts:free`) and Monid (`sft /free/linkedin/*`) endpoints **before** opening the `preview_*` / Chrome browser. Fall back to browser reading only if endpoints miss or daily free quota is exhausted.
+- **Email & catch-all policy:** Find and SMTP-verify a direct decision-maker work email first. If a domain returns catch-all, run `filtrat.people.email.verify.resolve_catchall:free` ($0.00, 30/day) to resolve it; **reject/blank any unresolved catch-all address**. If only a generic business/trade inbox (`orders@`, `sales@`, `info@`) exists, explicitly flag it as `Generic business inbox` and **never score the row as Hot** (max Warm).
 - **Mandatory Personal hook / common ground (column R on A:Y standard tabs):** Every lead row MUST have `Personal hook / common ground` filled before the run is reported done (never leave blank, never ask). Cite `<fact> (<source>, <date>)`; prefix unconfirmed items `Weak/unverified:`; end with `Common ground: <link to Maaz>` or `Common ground: none found`. No sensitive/private content.
 - **Sheet headers:** Always read the tab's header row first (`A1:Y1`) and map columns by header name (standard tabs are A–Y with tracking checkboxes `FALSE` in S–X and `Sources` in Y).
 - **Always SCORE** after anything that changes lead data. Skip steps whose output is already present and fresh.
@@ -47,30 +51,36 @@ Extract: ICP named or implied (`Healthcare Clinics` or `Specialty F&B Wholesaler
 - **LinkedIn first:** Blank connection request → only after acceptance, send **one** under-35-word, zero-pitch operational A-or-B question that **never mentions "AI"**.
 - **Cold email:** Strictly plain-text Email 1 **under 55 words, zero links** (never include `maazahmad.tech` until the prospect replies), anchored to the single ICP-specific workflow leak, followed by two brief follow-ups on **Day 3** and **Day 7**.
 
-## Spend Policy (Monid MCP Free-First Strategy)
-Always exhaust **$0.00 free tools** before proposing any paid spend:
-1. **Free Tier ($0.00 — use freely, no approval needed):**
-   - Built-in web search/fetch + browser (`preview_*` / Chrome) for manual LinkedIn recent-activity checks.
-   - Free DNS MX lookup (`https://dns.google/resolve?name=<domain>&type=MX`).
-   - **Monid MCP free endpoints (`$0.00/call`):**
-     - `apollo /mixed_people/api_search` (**$0.00/call**, healthy — search decision-makers by title, seniority, company & GCC/SEA location!)
-     - `tinyfish /free/search` (live web/news search, 500/hr)
-     - `tinyfish /free/fetch` (batch-fetch up to 10 URLs/call, 1,000 URLs/day — ideal for homepages, About/Team, wholesale/trade pages, WhatsApp/booking buttons)
-     - `sft /free/linkedin/search` (find `/in/` profiles by title/company/location, 30/day)
-     - `sft /free/linkedin/enrich` (public LinkedIn profile bio/experience for personal hooks & fake-profile cross-check, 30/day)
-     - `sft /free/people/search-by-description` (plain-English founder search, 30/day)
-     - `sft /free/people/enrich` (free work email lookup, 30/day — try first before paid email waterfall)
-     - `sft /free/instagram/profile` & `/free/instagram/posts`, `sft /free/x/search`, and free Reddit/social endpoints (200/day shared — buying signals & hooks)
-2. **Ultra-Cheap Paid Monid Tier (Hot/Warm leads ONLY, stop-at-first-hit waterfall — ask first):**
-   - Google Maps places: `crawl4ai /google/maps-places` ($0.00013/call) or `litescrape /google/maps` ($0.00015/call)
-   - Google Maps reviews (missed-call / slow-reply signals): `crawl4ai /google/maps-reviews` ($0.00014/call) or `litescrape /google/reviews` ($0.00015/call)
-   - LinkedIn posts (only if browser unavailable): `litescrape /linkedin/company-posts` ($0.00015/call), `scrapecreators /linkedin/profile` ($0.00188/call), `ploid /linkedin/posts` ($0.003/call)
-   - **Clay-style Email Waterfall** (verify candidate first, stop at first deliverable hit, **reject catch-all**): `reversecontact /v2/contact/email/verify` ($0.005/email) → if missing/undeliverable: `hunterio /email-finder` ($0.0245/hit) → `apollo /people/match` ($0.026/hit, `reveal_phone_number: false`) → verify found email (`reversecontact` $0.005 or `hunterio /email-verifier` $0.01225). Skip PDL ($0.28) unless Maaz explicitly approves.
+## Spend Policy (Combined Treg `:free` + Monid Free-First Strategy)
+Exhaust **both** Treg `:free` (resets 00:00 UTC; append `:free` to `endpoint_id`) and Monid `$0.00` daily pools in tandem to maximize daily lead nourishment at `$0.00`. Use small paid tiers whenever Maaz instructs or approves them.
+
+1. **Combined Free Tier (`$0.00` — use both pools fully every day, no approval needed):**
+   - **Stage 2 — Fast Qualification & Enrichment (5–25 staff, revenue, website checks):**
+     - **Treg `:free`:** `treg.companies.search:free` (30/day), `treg.companies.enrich:free` (30/day, 36 providers), `hunter.companies.enrich:free` (30/day — headcount, revenue, tech), `treg.people.search:free` (30/day, 27 providers), `treg.people.enrich:free` (30/day, 38 providers), `parallel.people.search:free` (30/day semantic founder search), `treg.google.serp.maps:free` (30/day), `crawl4ai.web.extract.structured:free` (30/day — JSON/contact extraction), `treg.web.extract:free` (30/day), `treg.web.crawl:free` (30/day).
+     - **Monid `$0.00`:** `apollo /mixed_people/api_search` (unmetered free — search decision-makers by title/seniority/company/geo), `tinyfish /free/search` (500/hr), `tinyfish /free/fetch` (up to 10 URLs/call, 1,000 URLs/day), `sft /free/people/search-by-description` (30/day).
+   - **Stage 3 — LinkedIn (Endpoint first, before `preview_*` / Chrome browser):**
+     - **Treg `:free`:** `treg.linkedin.user.profile:free` (30/day), `treg.linkedin.user.posts:free` (200/day social pool), `treg.linkedin.company.profile:free` (social pool), `treg.linkedin.company.posts:free` (social pool).
+     - **Monid `$0.00`:** `sft /free/linkedin/search` (30/day), `sft /free/linkedin/enrich` (30/day).
+     - Fallback: `preview_*` / Chrome browser (read-only) only if endpoints miss or daily free pools are exhausted.
+   - **Stage 3 — Nourishing Signals & Personalisation Hooks (`$0.00`):**
+     - **Reviews (stated pain):** `treg.google.maps.reviews:free` (30/day), `crawl4ai.trustpilot.business.reviews:free` (30/day).
+     - **Ad Spend (proof of paid lead leakage):** `treg.meta-ads.library.advertiser:free` (30/day), `treg.meta-ads.library.search:free` (30/day), `scrapecreators.v1-google-company-ads:free` (30/day).
+     - **Instagram (activity & DM volume):** `treg.instagram.user.profile:free` & `treg.instagram.user.posts:free` (200/day social pool) + Monid `sft /free/instagram/profile` & `/free/instagram/posts` (200/day shared).
+     - **Hiring & News Triggers:** `hirebase.companies.jobs:free` (30/day), `anyapi.linkedin.search.jobs:free` (social pool), `treg.google.serp.news:free` (30/day), `treg.web.search.news:free` (30/day).
+     - **Column R (Personal Hook / Common Ground):** `treg.youtube.search.videos:free`, `treg.x.user.posts:free`, `treg.reddit.search.posts:free` (200/day social pool) + Monid `sft /free/x/search` & free Reddit endpoints.
+   - **Stage 3 — Email Finding, SMTP Verification & Catch-All Resolution (`$0.00`):**
+     - **Find:** `treg.people.email.find:free` (30/day, 35 providers) → `blitzapi.people.email.find:free` (30/day) → `thecompaniesapi.companies.email_pattern:free` (30/day) + Monid `sft /free/people/enrich` (30/day).
+     - **Verify (SMTP):** `treg.people.email.verify:free` (30/day, 20 providers) → `tomba.people.email.verify:free` (**50/day**, catch-all/disposable/role/SMTP) → `millionverifier.people.email.verify:free` (30/day) + free DNS MX check (`https://dns.google/resolve?name=<domain>&type=MX`).
+     - **Catch-All Resolution:** `filtrat.people.email.verify.resolve_catchall:free` (30/day, 99.4% works) — resolve catch-all domains before rejecting.
+2. **Small Paid Tier (when free daily pools are exhausted, for Apify initial bulk scrapes, or when Maaz instructs/approves):**
+   - **Initial mass scraping:** Apify actors (e.g., Google Maps / directory scrapers) — price via `fetch-actor-details` first.
+   - **Treg paid overflow (drop `:free` suffix, set `max_cost_usd`):** same routed endpoints (`treg.people.email.find` with `X-Treg-Route-Max-Cost: 0.05`, `treg.people.email.verify` ~$0.00075+, `filtrat.people.email.verify.resolve_catchall` $0.0009, `treg.google.maps.reviews` ~$0.00014+).
+   - **Monid ultra-cheap paid:** `crawl4ai /google/maps-places` ($0.00013), `crawl4ai /google/maps-reviews` ($0.00014), `reversecontact /v2/contact/email/verify` ($0.005), `hunterio /email-finder` ($0.0245), `apollo /people/match` ($0.026, `reveal_phone_number: false`). Skip PDL ($0.28) unless explicitly approved.
 3. **Approval & Accountability:**
-   - Check `monid_balance` before proposing paid calls.
-   - Batch ALL paid needs for the run into **ONE** concise approval ask: exact Monid provider/endpoint, item count, total estimated USD, and which Hot/Warm leads. Options: approve all / verification only / skip paid. Never spend without a clear yes.
-   - Use `monid_dispute` (free) on any paid run that returns broken/empty data. Report total spend at the end.
+   - Check `treg` `balance` / `monid_balance` before proposing paid calls.
+   - If Maaz has not already instructed paid spend for the run, batch ALL paid needs into **ONE** concise approval ask (provider/endpoint, item count, total estimated USD, which Hot/Warm leads). Options: approve all / verification only / skip paid. Never spend uninstructed without a clear yes.
+   - Use `monid_dispute` (free) or treg `feedback` on broken paid calls. Report exact spend at the end (`$0.00` or exact USD).
 
 ## Step 3: Plan, Execute, Report
-State a one-line plan first, e.g. `Plan: find 12 GCC Healthcare Clinics (5-25 staff), enrich via free Monid, verify, score, Healthcare Clinics tab.` For batches: load existing leads across all tabs first for dedupe, collect ~1.5x candidates passing hard filters, enrich in groups of 5, drop Cold/out-of-ICP leads, write, then re-read appended rows and spot-check 3 LinkedIn URLs and email columns.
-Report sized to the request: single lead = fields + fit in a few lines. Batch = rows added (Hot/Warm/Cold counts), top 3 hooks, spend ($0.00 or exact USD), gaps. No step recap.
+State a one-line plan first, e.g. `Plan: mass-scrape GCC Healthcare Clinics, qualify/discard to 5–25 staff, nourish top 12 via combined Treg :free + Monid free pools, verify/resolve catch-alls, score, Healthcare Clinics tab.` For batches: load existing leads across all tabs first for dedupe, run Stage 1 (mass scrape) → Stage 2 (qualify & discard hard-filter fails) → Stage 3 (nourish in groups of 5 using combined Treg `:free` + Monid free pools), write, then re-read appended rows and spot-check 3 LinkedIn URLs and email columns.
+Report sized to the request: single lead = fields + fit in a few lines. Batch = rows added (Hot/Warm/Cold counts), top 3 hooks, spend (`$0.00` or exact USD), remaining free-pool notes/gaps. No step recap.

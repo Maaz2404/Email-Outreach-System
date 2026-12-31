@@ -14,8 +14,10 @@ import {
 } from "@/components/ui";
 
 interface BriefFields {
-  method: "four_step" | "example"; personalisation: string; who_am_i: string; offer: string; cta: string;
-  example_email: string; subject_guide: string; example_subject: string; model_emails: string[]; signature?: string; constraints?: string;
+  method: "four_step" | "example" | "locked_offer"; personalisation: string; who_am_i: string; offer: string; cta: string;
+  example_email: string; subject_guide: string; example_subject: string;
+  locked_subject?: string; locked_template?: string;
+  model_emails: string[]; signature?: string; rules?: string; constraints?: string;
 }
 interface Campaign extends BriefFields {
   id: number; name: string; ab_enabled: boolean; variant_b: BriefFields; status: string; period_start: string | null; period_end: string | null;
@@ -808,6 +810,7 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
   const oRef = useRef<HTMLTextAreaElement>(null);
   const cRef = useRef<HTMLTextAreaElement>(null);
   const eeRef = useRef<HTMLTextAreaElement>(null);
+  const ltRef = useRef<HTMLTextAreaElement>(null);
   const sigRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { setB(campaign); setDirty(false); setTab("A"); }, [campaign.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = (patch: Partial<Campaign>) => { setB((x) => ({ ...x, ...patch })); setDirty(true); };
@@ -828,7 +831,8 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
       variant_b: {
         method: x.method, personalisation: x.personalisation, who_am_i: x.who_am_i, offer: x.offer, cta: x.cta,
         example_email: x.example_email, subject_guide: x.subject_guide, example_subject: x.example_subject,
-        model_emails: [...x.model_emails], signature: x.signature ?? "", constraints: x.constraints ?? "",
+        locked_subject: x.locked_subject ?? "", locked_template: x.locked_template ?? "",
+        model_emails: [...x.model_emails], signature: x.signature ?? "", rules: x.rules ?? "", constraints: x.constraints ?? "",
       },
     }));
     setDirty(true);
@@ -840,10 +844,17 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
     setSaving(true);
     setErr(null);
     try {
-      const { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature, constraints, ab_enabled, variant_b } = b;
+      const {
+        name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject,
+        locked_subject, locked_template, model_emails, signature, rules, constraints, ab_enabled, variant_b,
+      } = b;
       onSaved(await api<Detail>(`/api/campaigns/${campaign.id}`, {
         method: "PATCH",
-        body: { name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject, model_emails, signature: signature ?? "", constraints: constraints ?? "", ab_enabled, variant_b },
+        body: {
+          name, method, personalisation, who_am_i, offer, cta, example_email, subject_guide, example_subject,
+          locked_subject: locked_subject ?? "", locked_template: locked_template ?? "",
+          model_emails, signature: signature ?? "", rules: rules ?? "", constraints: constraints ?? "", ab_enabled, variant_b,
+        },
       }));
       setDirty(false);
       toast.success("Brief saved");
@@ -913,6 +924,7 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
           <div role="radiogroup" className="row" style={{ gap: 16 }}>
             <label className="check-label"><input type="radio" name={`method-${tab}`} checked={active.method === "four_step"} onChange={() => setActive({ method: "four_step" })} /> 4-step framework</label>
             <label className="check-label"><input type="radio" name={`method-${tab}`} checked={active.method === "example"} onChange={() => setActive({ method: "example" })} /> Imitate an example email</label>
+            <label className="check-label"><input type="radio" name={`method-${tab}`} checked={active.method === "locked_offer"} onChange={() => setActive({ method: "locked_offer" })} /> Locked template (&#123;&#123;slots&#125;&#125;)</label>
           </div>
         </Field>
         {active.method === "four_step" ? (
@@ -934,6 +946,30 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
               placeholder: "One specific, easy ask",
             })}
           </>
+        ) : active.method === "locked_offer" ? (
+          <>
+            <Field label="Locked subject" htmlFor="b-ls" hint="Everything outside {{...}} stays verbatim. Leave blank to let the AI write a short 2–5 word subject.">
+              <input id="b-ls" value={active.locked_subject ?? ""} onChange={(e) => setActive({ locked_subject: e.target.value })} placeholder="e.g. quick question about {{company name}}" />
+            </Field>
+            {linkField("b-lt", "Locked email template", ltRef, active.locked_template ?? "", (locked_template) => setActive({ locked_template }), {
+              hint: "100% locked outside {{...}}. Put instructions or fields inside double curly braces — the AI only fills those slots from lead data and code splices them into your exact text.",
+              placeholder: "Hi {{first name}},\n\n{{1-sentence operational opener from their Google reviews or active ads}}\n\nWe help clinics text missed callers back in 60s and book them automatically.\n\nMind if I send a 45-sec demo?",
+              minHeight: 220,
+            })}
+            {(() => {
+              const found = [...`${active.locked_subject ?? ""}\n${active.locked_template ?? ""}`.matchAll(/\{\{([\s\S]*?)\}\}/g)]
+                .map((m) => m[1].trim()).filter(Boolean);
+              return (
+                <div className="field" style={{ marginTop: -8 }}>
+                  <div className="hint">
+                    {found.length === 0
+                      ? "No {{slots}} detected — this template will be sent verbatim with zero AI rewriting."
+                      : <>Detected {plural(found.length, "AI slot")}: {found.map((s, i) => <span key={i} className="pill info" style={{ marginRight: 6, fontSize: 11 }}>{`{{${s}}}`}</span>)}</>}
+                  </div>
+                </div>
+              );
+            })()}
+          </>
         ) : (
           <>
             <Field label="Example subject" htmlFor="b-es" hint="Subjects are written in this style, or kept as is if nothing in it is lead-specific.">
@@ -950,9 +986,13 @@ function BriefEditor({ campaign, onSaved }: { campaign: Campaign; onSaved: (d: D
           placeholder: "e.g.\nBest,\nMaaz Ahmad\n[GitHub](https://github.com/...) · [LinkedIn](https://linkedin.com/in/...)",
           minHeight: 90,
         })}
-        <Field label="Constraints / Don’t do" htmlFor="b-cons" hint="Hard rules the AI must obey — overrides general style suggestions (e.g. banned phrases, formatting, length, or patterns to avoid).">
+        <Field label="Rules / Must do (optional)" htmlFor="b-rules" hint="Required rules the AI must follow — overrides general style suggestions (e.g. tone, greeting style, proof angle, or formatting you want included).">
+          <textarea id="b-rules" value={active.rules ?? ""} onChange={(e) => setActive({ rules: e.target.value })} style={{ minHeight: 84 }}
+            placeholder={"e.g.\n- Start with Salam for GCC leads\n- Reference a specific Google review or active ad when available\n- End with a soft question asking to send a 45-sec demo"} />
+        </Field>
+        <Field label="Constraints / Don’t do (optional)" htmlFor="b-cons" hint="Hard rules the AI must obey — overrides general style suggestions (e.g. banned phrases, formatting, length, or patterns to avoid).">
           <textarea id="b-cons" value={active.constraints ?? ""} onChange={(e) => setActive({ constraints: e.target.value })} style={{ minHeight: 84 }}
-            placeholder={"e.g.\n- Never use em-dashes (—)\n- Don't open with \"Saw your post\"\n- Keep under 90 words\n- Never mention pricing or guarantees"} />
+            placeholder={"e.g.\n- Never use em-dashes (—)\n- Don't mention \"AI\" or \"LLM\"\n- Keep under 75 words\n- Never mention pricing or guarantees"} />
         </Field>
         <Field label="Model emails" hint="Optional: past emails that got good results.">
           <div className="stack" style={{ gap: 8 }}>

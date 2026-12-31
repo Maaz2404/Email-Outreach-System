@@ -90,7 +90,7 @@ The `ICPs` tab row may still say "~15 staff, home-service only". Maaz has since 
 
 - **B2B segment (added 2026-11-18, same ICP and same `Gulf Marketplaces` tab):** B2B digital marketplaces in food suppliers, retail, wholesale, e-commerce and agriculture, in the **UK and Pakistan (~50/50)**, **under 50 employees**, founder/CEO as contact. Email rule: verified decision-maker email only — **never include catch-all**; if no verified founder/CEO email, include the **business support email** and mark it `Generic support inbox` in column N (generic inboxes never count towards Hot). Note the segment ("B2B UK" / "B2B PK") in column J.
 
-Standing rule: **LinkedIn is always browsed manually via a browser / computer use. No external LinkedIn scraping.**
+Standing rule: **For LinkedIn profiles and posts, call Treg (`treg.linkedin.*:free`) / Monid (`sft /free/linkedin/*`) endpoints first; fall back to `preview_*` / Chrome browser (read-only) only if endpoints miss or daily free pools are exhausted.**
 
 ## 5. Workflow — three skills
 
@@ -123,18 +123,19 @@ Done through the Google Sheets connector/MCP:
 - **VERIFY (email):** free first — published on site → pattern from other published addresses → MX check via `https://dns.google/resolve?name=<domain>&type=MX`. Paid verification only for Hot/Warm, after approval. Never label `Verified` without a paid SMTP result.
 - **SCORE:** Hot needs (right persona + confirmed `/in/` URL) AND (email Verified/Published/Pattern+MX) AND (≥1 strong signal: posted in 30d, stated matching pain, or trigger within 6 months). Cold if hard-filter fail / wrong persona / 12+ months inactive without personal email / wrong business type. Else Warm.
 
-## 6. Spend policy (paid tools)
+## 6. Spend policy (Combined Treg `:free` + Monid free-first)
 
-- **Free first.** Web search/fetch, browser LinkedIn reading, DNS MX check, Google Maps.
-- **Paid tools:** treg, Vibe Prospecting (`estimate-cost` first, then match/enrich prospects), Apify (LinkedIn post scraper, email verifier, Google Maps scraper).
-- Use only for Hot/Warm leads still missing decision-maker, posts, or verified email.
-- Batch **all** paid needs for the run into ONE request (tool, item count, estimated cost, which leads) and ask Maaz: approve all / verification only / skip paid. **Never spend without a clear yes.** Report spend at the end.
+- **3-stage funnel:** (1) Mass-scrape initial raw candidate list (Apify or bulk search) → (2) **Qualify & discard** hard-filter fails first using fast free qualification endpoints → (3) **Nourish qualified leads only** by exhausting **both** Treg `:free` (resets 00:00 UTC) and Monid `$0.00` daily pools in tandem. See `lead-router-SKILL.md` for the full endpoint list.
+- **Free pools (`$0.00`, use fully every day):**
+  - **Treg `:free`:** Google Maps (`treg.google.serp.maps:free`, `treg.google.maps.reviews:free`, `crawl4ai.trustpilot.business.reviews:free`), company/people qualification & enrichment (`treg.companies.search:free`, `treg.companies.enrich:free`, `hunter.companies.enrich:free`, `treg.people.search:free`, `treg.people.enrich:free`, `parallel.people.search:free`, `crawl4ai.web.extract.structured:free`, `treg.web.extract:free`, `treg.web.crawl:free`), LinkedIn endpoint-first (`treg.linkedin.user.profile:free`, `treg.linkedin.user.posts:free`, `treg.linkedin.company.*:free`), email finding/SMTP/catch-all resolution (`treg.people.email.find:free`, `blitzapi.people.email.find:free`, `thecompaniesapi.companies.email_pattern:free`, `treg.people.email.verify:free`, `tomba.people.email.verify:free`, `millionverifier.people.email.verify:free`, `filtrat.people.email.verify.resolve_catchall:free`), and nourishing signals (Meta/Google Ad Libraries, Instagram, jobs/hiring, Google/web news, YouTube/X/Reddit for Column R).
+  - **Monid `$0.00`:** `apollo /mixed_people/api_search`, `tinyfish /free/search`, `tinyfish /free/fetch`, `sft /free/linkedin/*`, `sft /free/people/*`, `sft /free/instagram/*`, `sft /free/x/search`, free Reddit.
+- **Small paid tier (Apify initial bulk scrapes, treg paid overflow, Monid ultra-cheap paid):** Fine when Maaz instructs it; otherwise batch all paid needs into ONE approval request (tool, item count, estimated cost, which leads). Report spend at the end.
 
 ## 7. Hard rules (summary)
 
 - Never invent data: use `Not found` / `Not checked`. Everything must come from something read in the run; cite URLs.
-- Column T filled on every row before reporting done.
-- LinkedIn: manual browsing only; read-only actions.
+- Column R (`Personal hook / common ground`, formerly T) filled on every row before reporting done.
+- LinkedIn: use Treg/Monid endpoints first; fall back to read-only browser only if endpoints miss or daily free pools run out.
 - Never overwrite/delete existing sheet rows.
 - Never ask Maaz which skill to use; ask at most ONE clarifying question on ambiguous prompts (ICP + how many; default 15).
 - Outreach drafting/sending/follow-ups are out of scope of the lead skills.
@@ -144,10 +145,10 @@ Done through the Google Sheets connector/MCP:
 | Need | Tool |
 |---|---|
 | Sheet read/write | Google Sheets MCP (`get_spreadsheet`, `get_values`, `append_values`, `update_values`, `update_spreadsheet`) |
-| Web research | WebSearch / WebFetch |
-| LinkedIn reading | Claude in Chrome (Maaz's Brave browser) — manual, read-only |
-| Locations | Google Maps (browser) / Apify Google Maps scraper (paid) |
-| Paid enrichment | treg, Vibe Prospecting MCP, Apify MCP |
+| Initial mass scrape | Apify MCP (Google Maps / directory scrapers) or bulk search |
+| Free qualification & nourishment | **Treg MCP (`:free` daily pool)** + **Monid MCP (`$0.00` free endpoints)** — combine both daily |
+| LinkedIn reading | Treg (`treg.linkedin.*:free`) + Monid (`sft /free/linkedin/*`) first → `preview_*` / Chrome browser fallback (read-only) |
+| Paid overflow | Treg (without `:free`, `max_cost_usd` cap), Monid ultra-cheap paid, Apify MCP |
 | Email drafts/send | Gmail MCP (`create_draft`, `send_message`); send-as maaz@synconnekt.com |
 
 ## 9. Goal 2 — outreach drafting (not yet codified as a skill)

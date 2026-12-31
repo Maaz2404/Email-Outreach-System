@@ -75,6 +75,7 @@ export default function LeadsPage() {
   const [campaignF, setCampaignF] = useState("");
   const [withEmail, setWithEmail] = useState(false);
   const [posted30, setPosted30] = useState(false);
+  const [noLiContact, setNoLiContact] = useState(false);
   const [addedSince, setAddedSince] = useState("");
   const [sort, setSort] = useState<Sort>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -112,10 +113,10 @@ export default function LeadsPage() {
 
   const emailStatuses = useMemo(() => [...new Set((data?.leads ?? []).map((l) => (l.fields["Email status"] ?? "").trim()).filter(Boolean))].sort(), [data]);
   const campaignNames = useMemo(() => [...new Set(Object.values(data?.app ?? {}).map((a) => a.campaign))].sort(), [data]);
-  const popFilters = [stage, emailStatus, campaignF, withEmail, posted30, addedSince].filter(Boolean).length;
+  const popFilters = [stage, emailStatus, campaignF, withEmail, posted30, noLiContact, addedSince].filter(Boolean).length;
   const filtersOn = !!(q || fit || popFilters);
   function clearAll() {
-    setQ(""); setFit(""); setStage(""); setEmailStatus(""); setCampaignF(""); setWithEmail(false); setPosted30(false); setAddedSince(""); setSort(null);
+    setQ(""); setFit(""); setStage(""); setEmailStatus(""); setCampaignF(""); setWithEmail(false); setPosted30(false); setNoLiContact(false); setAddedSince(""); setSort(null);
   }
 
   const visible = useMemo(() => {
@@ -131,6 +132,7 @@ export default function LeadsPage() {
       if (campaignF === "none" ? app : campaignF === "any" ? !app : campaignF && app?.campaign !== campaignF) return false;
       if (withEmail && !hasEmail(f["Email (person)"])) return false;
       if (posted30 && (f["Posted last 30d"] ?? "").trim().toLowerCase() !== "yes") return false;
+      if (noLiContact && LI_COLS.some((c) => isTrue(f[c]))) return false;
       if (since !== null) { const d = dateNum(f["Date added"]); if (d === null || d < since) return false; }
       if (!needle) return true;
       return ["Organization", "Contact", "Email (person)", "Location", "Job title", "Company info", "Problems / signals", "Relevance Badge", "Remote Policy", "Source"].some((c) => (f[c] ?? "").toLowerCase().includes(needle));
@@ -157,7 +159,7 @@ export default function LeadsPage() {
         return c * m || a.i - b.i;
       })
       .map((x) => x.l);
-  }, [data, q, fit, stage, emailStatus, campaignF, withEmail, posted30, addedSince, sort]);
+  }, [data, q, fit, stage, emailStatus, campaignF, withEmail, posted30, noLiContact, addedSince, sort]);
   useEffect(() => setLastClicked(null), [visible]);
 
   const counts = useMemo(() => {
@@ -355,6 +357,7 @@ export default function LeadsPage() {
           {campaignF && <Chip onClear={() => setCampaignF("")}>{campaignF === "none" ? "Not in a campaign" : campaignF === "any" ? "In any campaign" : `In ${campaignF}`}</Chip>}
           {withEmail && <Chip onClear={() => setWithEmail(false)}>Has email</Chip>}
           {posted30 && <Chip onClear={() => setPosted30(false)}>Posted last 30d</Chip>}
+          {noLiContact && <Chip onClear={() => setNoLiContact(false)}>No LinkedIn contact</Chip>}
           {addedSince && <Chip onClear={() => setAddedSince("")}>Added since {addedSince}</Chip>}
           {sort && <Chip onClear={() => setSort(null)}>Sorted by {sort.key} {sort.dir === "desc" ? "↓" : "↑"}</Chip>}
           <Button variant="ghost" size="sm" onClick={clearAll}>Clear all</Button>
@@ -535,6 +538,7 @@ export default function LeadsPage() {
             <div className="stack" style={{ gap: 8 }}>
               <label className="check-label"><input type="checkbox" checked={withEmail} onChange={(e) => setWithEmail(e.target.checked)} /> Has a usable email</label>
               <label className="check-label"><input type="checkbox" checked={posted30} onChange={(e) => setPosted30(e.target.checked)} /> Posted on LinkedIn in the last 30 days</label>
+              <label className="check-label"><input type="checkbox" checked={noLiContact} onChange={(e) => setNoLiContact(e.target.checked)} /> No LinkedIn contact</label>
             </div>
           </div>
         </Popover>

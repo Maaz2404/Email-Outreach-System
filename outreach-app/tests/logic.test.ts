@@ -7,7 +7,10 @@ import {
 } from "../lib/schedule.ts";
 import { orderLineup, fitRank } from "../lib/followups.ts";
 import { isBounce, bouncedRecipients, isAutoReply, threadMessageIds, type InboundView } from "../lib/inboundDetect.ts";
-import { extractJson, buildDraftMessages } from "../lib/prompts.ts";
+import {
+  extractJson, buildDraftMessages,
+  extractTemplateSlots, buildLockedOfferMessages, assembleLockedOffer, planLockedOffer,
+} from "../lib/prompts.ts";
 
 test("lead identity ignores protocol, www, path and case", () => {
   assert.equal(normalizeDomain("https://www.Resal.me/en/about"), "resal.me");
@@ -239,4 +242,67 @@ test("draft prompt carries the subject for both methods", () => {
   assert.ok(four.includes("Subject: quick one {first name}"));
   const ex = buildDraftMessages({ ...base, method: "example", example_subject: "quick one Sam" }, { Contact: "Jo" }, "Maaz")[1].content;
   assert.ok(ex.includes("Subject: quick one Sam\n\nHi Sam"));
+});
+
+test("STYLE_RULES enforces 45-85 words, business relevance, and no fake typos", () => {
+  const msgs = buildDraftMessages(
+    {
+      method: "four_step", personalisation: "", who_am_i: "dev", offer: "free demo", cta: "mind if I send?",
+      example_email: "", subject_guide: "", example_subject: "", model_emails: [],
+      rules: "Start with Salam for GCC leads", constraints: "Never use em-dashes",
+    },
+    { Organization: "Dental Plus", Contact: "Sara" },
+    "Maaz",
+  );
+  assert.ok(msgs[0].content.includes("45-85 words"));
+  assert.ok(msgs[0].content.includes("business/operational relevance first"));
+  assert.ok(!msgs[0].content.includes('lowercase "i"'));
+  assert.ok(msgs[1].content.includes("Required rules / MUST do"));
+  assert.ok(msgs[1].content.includes("Start with Salam for GCC leads"));
+  assert.ok(msgs[1].content.includes("Hard constraints / Do NOT do"));
+  assert.ok(msgs[1].content.includes("Never use em-dashes"));
+});
+
+test("locked_offer deterministically preserves 100% of text outside {{...}} slots", () => {
+  const brief = {
+    method: "locked_offer" as const,
+    personalisation: "", who_am_i: "", offer: "", cta: "", example_email: "", subject_guide: "", example_subject: "",
+    locked_subject: "quick question about {{company name}}",
+    locked_template: "Hi {{first name}},\n\n{{1-sentence operational opener from reviews}}\n\nWe text missed callers back in 60s and book them automatically.\n\nMind if I send a 45-sec demo?",
+    model_emails: [],
+    rules: "Keep opener under 18 words",
+    constraints: "Never mention AI",
+  };
+  const slots = extractTemplateSlots(brief.locked_template, "body");
+  assert.equal(slots.length, 2);
+  assert.equal(slots[0].id, "body_1");
+  assert.equal(slots[1].instruction, "1-sentence operational opener from reviews");
+
+  const { plan, messages } = buildLockedOfferMessages(brief, { Organization: "Smile Clinic", Contact: "Sara Khan", "Problems / signals": "Google review mentioned missed calls" }, "Maaz");
+  assert.equal(plan.needsLlm, true);
+  assert.ok(messages[1].content.includes("Required rules / MUST do"));
+  assert.ok(messages[1].content.includes("Keep opener under 18 words"));
+  assert.ok(messages[1].content.includes("Hard constraints / Do NOT do"));
+
+  const out = assembleLockedOffer(plan, JSON.stringify({
+    slots: {
+      subj_1: "Smile Clinic",
+      body_1: "Sara",
+      body_2: "Noticed a recent Google review mentioning unanswered calls at Smile Clinic.",
+    },
+  }));
+  assert.equal(out.subject, "quick question about Smile Clinic");
+  assert.equal(
+    out.body,
+    "Hi Sara,\n\nNoticed a recent Google review mentioning unanswered calls at Smile Clinic.\n\nWe text missed callers back in 60s and book them automatically.\n\nMind if I send a 45-sec demo?",
+  );
+
+  // Rejects missing slot or leftover braces
+  assert.throws(() => assembleLockedOffer(plan, JSON.stringify({ slots: { subj_1: "Smile Clinic", body_1: "Sara" } })), /missed required template slot/i);
+  assert.throws(() => assembleLockedOffer(plan, JSON.stringify({ slots: { subj_1: "Smile Clinic", body_1: "{{Sara}}", body_2: "ok" } })), /unresolved placeholder braces/i);
+
+  // Pure static locked template needs no LLM call
+  const staticPlan = planLockedOffer({ ...brief, locked_subject: "quick question", locked_template: "Hi there,\n\nExact locked copy." });
+  assert.equal(staticPlan.needsLlm, false);
+  assert.deepEqual(assembleLockedOffer(staticPlan, ""), { subject: "quick question", body: "Hi there,\n\nExact locked copy." });
 });
