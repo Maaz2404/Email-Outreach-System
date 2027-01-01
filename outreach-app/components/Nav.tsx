@@ -21,6 +21,7 @@ const GROUPS: { title?: string; links: Link_[] }[] = [
   { links: [{ href: "/", label: "Overview", icon: "home" }] },
   { title: "Workflow", links: [
     { href: "/finder", label: "Find leads", icon: "sparkle" },
+    { href: "/linkedin", label: "LinkedIn Queue", icon: "linkedin" },
     { href: "/leads", label: "Leads", icon: "users" },
     { href: "/campaigns", label: "Campaigns", icon: "send", count: "drafts" },
     { href: "/followups", label: "Follow-ups", icon: "repeat", count: "followups" },

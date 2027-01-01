@@ -40,27 +40,33 @@ function sheetId(): string {
   return id;
 }
 
-async function call<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown, params?: Record<string, string>): Promise<T> {
+export async function sheetsCall<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown, params?: Record<string, string>): Promise<T> {
   const url = new URL(`${API}/${sheetId()}${path}`);
   for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);
   const res = await auth().request<T>({ url: url.toString(), method, data: body });
   return res.data;
 }
 
+const call = sheetsCall;
+
 // ---- tabs ----
 export async function listLeadTabs(): Promise<{ sheetId: number; title: string }[]> {
   const data = await call<{ sheets: { properties: { sheetId: number; title: string } }[] }>("GET", "", undefined, {
     fields: "sheets.properties(sheetId,title)",
   });
-  return data.sheets.map((s) => s.properties).filter((p) => p.title !== "ICPs" && p.title !== DELETED_TAB && !/backup/i.test(p.title));
+  return data.sheets
+    .map((s) => s.properties)
+    .filter((p) => p.title !== "ICPs" && p.title !== DELETED_TAB && p.title !== "LinkedIn Queue" && !/backup/i.test(p.title));
 }
 
-async function allTabs(): Promise<{ sheetId: number; title: string }[]> {
+export async function allSheetTabs(): Promise<{ sheetId: number; title: string }[]> {
   const data = await call<{ sheets: { properties: { sheetId: number; title: string } }[] }>("GET", "", undefined, {
     fields: "sheets.properties(sheetId,title)",
   });
   return data.sheets.map((s) => s.properties);
 }
+
+const allTabs = allSheetTabs;
 
 /** Deleted rows are copied here first, so a delete from the app can always be undone by hand. */
 export const DELETED_TAB = "Deleted leads";
